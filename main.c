@@ -939,29 +939,27 @@ static int applySaveBlob(const SaveBlob *b)
 
 static int saveToMc(const SaveBlob *b)
 {
-    int fd;
+    int fd, w = 0;
     if (!mcReady) return 0;
-    mcMkdir("mc0:/SCRATCH_MINI");
+    mcMkDir(0, 0, "/SCRATCH_MINI");
     mcSync(0, NULL, NULL);
-    fd = mcOpen("mc0:/SCRATCH_MINI/PROJ1.SAV", O_WRONLY | O_CREAT | O_TRUNC);
+    fd = mcOpen(0, 0, "/SCRATCH_MINI/PROJ1.SAV", O_WRONLY | O_CREAT | O_TRUNC);
     if (fd < 0) return 0;
-    {
-        int w = mcWrite(fd, (void *)b, sizeof(SaveBlob));
-        mcSync(0, NULL, NULL);
-        mcClose(fd);
-        mcSync(0, NULL, NULL);
-        return (w == (int)sizeof(SaveBlob)) ? 1 : 0;
-    }
+    mcWrite(fd, (void *)b, sizeof(SaveBlob));
+    mcSync(0, NULL, &w);
+    mcClose(fd);
+    mcSync(0, NULL, NULL);
+    return (w == (int)sizeof(SaveBlob)) ? 1 : 0;
 }
 
 static int loadFromMc(SaveBlob *b)
 {
-    int fd, r;
+    int fd, r = 0;
     if (!mcReady) return 0;
-    fd = mcOpen("mc0:/SCRATCH_MINI/PROJ1.SAV", O_RDONLY);
+    fd = mcOpen(0, 0, "/SCRATCH_MINI/PROJ1.SAV", O_RDONLY);
     if (fd < 0) return 0;
-    r = mcRead(fd, (void *)b, sizeof(SaveBlob));
-    mcSync(0, NULL, NULL);
+    mcRead(fd, (void *)b, sizeof(SaveBlob));
+    mcSync(0, NULL, &r);
     mcClose(fd);
     mcSync(0, NULL, NULL);
     return (r == (int)sizeof(SaveBlob) && b->magic == SAVE_MAGIC) ? 1 : 0;
