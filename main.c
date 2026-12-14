@@ -1,5 +1,6 @@
-/* PAST SELF 2.5D - an original PS2 game with fake-3D graphics & 2-pad DualShock co-op.
-   Every orb you take creates a ghost that replays how you got it. */
+/* SCRATCH MINI ENGINE (NO SAVE) - PS2 gsKit + libpad
+   Left stick / D-Pad moves virtual cursor, CROSS (X) clicks/selects.
+   Everything lives in RAM and resets on reboot. */
 #include <tamtypes.h>
 #include <kernel.h>
 #include <sifrpc.h>
@@ -11,53 +12,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#define MAXG          24
-#define TAPE          600          /* 10 seconds per orb at 60fps */
-#define SIZE          14
-#define SPEED         3.5f
-#define DASH_MULT     2.35f
-#define DASH_DUR      10
-#define DASH_CD       180          /* 3s */
-#define WARP_CD       300          /* 5s */
-#define FREEZE_DUR    150          /* 2.5s */
-#define FREEZE_CD     420          /* 7s */
-#define PULSE_CD      240          /* 4s */
-#define PULSE_DUR     14
-#define COMBO_WIN     240          /* 4s */
-#define AX1           20
-#define AY1           68
-#define AX2           620
-#define AY2           428
+#define MAX_BLOCKS   16
+#define ARENA_X1     230.0f
+#define ARENA_Y1     76.0f
+#define ARENA_X2     616.0f
+#define ARENA_Y2     412.0f
 
-typedef struct { short x, y; } Pt;
-typedef struct { Pt p[TAPE]; int len, age; } Ghost;
+enum {
+    BLK_MOVE_RX = 0,  /* +10 X */
+    BLK_MOVE_LX,      /* -10 X */
+    BLK_MOVE_DY,      /* +10 Y */
+    BLK_MOVE_UY,      /* -10 Y */
+    BLK_BOUNCE,       /* bounce on arena edges */
+    BLK_COUNT
+};
 
-static Ghost ghost[MAXG];
-static Pt tape[TAPE];
-static int tapeLen, score, best, combo, comboT;
-static int safeT, warpT, dashT, dashActiveT;
-static int freezeT, freezeActiveT, pulseT, pulseActiveT;
-static int p2Active, p2SafeT, p2WarpT, p2DashT, p2DashActiveT;
-static int orbCount, bonusOrb, state, ticks;
-static float px, py, p2x, p2y;
-static int ox, oy;
-enum { TITLE, PLAY, PAUSED, OVER };
+enum { SCR_HOME = 0, SCR_EDITOR };
 
 static GSGLOBAL *gs;
-static char padBuf1[256] __attribute__((aligned(64)));
-static char padBuf2[256] __attribute__((aligned(64)));
+static char padBuf[256] __attribute__((aligned(64)));
 
-/* ---------- 2.5D perspective projection & drawing ---------- */
-static void project25D(float lx, float ly, float *sx, float *sy, float *scale)
-{
-    float nx = (lx - 320.0f) / 300.0f;
-    float ny = (ly - (float)AY1) / (float)(AY2 - AY1);
-    float persp = 0.66f + 0.34f * ny;
-    *scale = persp;
-    *sx = 320.0f + nx * 295.0f * persp;
-    *sy = 108.0f + ny * 305.0f;
-}
+static int screen = SCR_HOME;
+static float curX = 320.0f;
+static float curY = 224.0f;
 
+/* Sprite state (in RAM only) */
+static float spX = 415.0f;
+static float spY = 235.0f;
+static float spVx = 2.0f;
+static float spVy = 1.5f;
+static int spSize = 20;
+
+/* Program blocks in RAM only */
+static int prog[MAX_BLOCKS];
+static int progLen = 0;
+static int running = 0;
+static int pc = 0;
+static int stepTick = 0;
+
+/* ---------- 2.5D / Box / Font Helpers ---------- */
 static int clampC(int v)
 {
     if (v < 0) return 0;
@@ -74,35 +67,15 @@ static void box(float x, float y, float w, float h, int r, int g, int b)
                       GS_SETREG_RGBAQ(clampC(r), clampC(g), clampC(b), 0x80, 0));
 }
 
-static void block3D(float lx, float ly, float w, float h, float height3D,
-                    float floatZ, int r, int g, int b)
+/* Extruded 2.5D block for depth feel */
+static void block25D(float x, float y, float w, float h, float lift, int r, int g, int b)
 {
-    float sx, sy, sc;
-    float sw, sh, sh3d, sfloat;
-    project25D(lx + w * 0.5f, ly + h * 0.5f, &sx, &sy, &sc);
-
-    sw = w * sc;
-    sh = h * sc * 0.78f;
-    sh3d = height3D * sc;
-    sfloat = floatZ * sc;
-
-    sx -= sw * 0.5f;
-    sy -= sh * 0.5f;
-
-    /* ground shadow */
-    box(sx + 2.0f * sc, sy + 3.0f * sc, sw, sh, 4, 4, 14);
-
-    /* extruded front/side depth wall */
-    box(sx, sy - sfloat, sw, sh, r * 55 / 100, g * 55 / 100, b * 55 / 100);
-
-    /* lit top face */
-    box(sx, sy - sh3d - sfloat, sw, sh, r, g, b);
-
-    /* top highlight edge */
-    box(sx, sy - sh3d - sfloat, sw, 2.0f * sc, r + 35, g + 35, b + 35);
+    box(x + 2.0f, y + 3.0f, w, h, 4, 4, 14);
+    box(x, y, w, h, r * 55 / 100, g * 55 / 100, b * 55 / 100);
+    box(x, y - lift, w, h, r, g, b);
+    box(x, y - lift, w, 2.0f, r + 35, g + 35, b + 35);
 }
 
-/* 3x5 font, one octal digit per row */
 static const unsigned short AZ[26] = {
     025755,065656,034443,065556,074647,074644,034553,055755,072227,011152,
     055655,044447,057755,065555,025552,065644,025563,065655,034216,072222,
@@ -129,396 +102,245 @@ static void center(float y, float s, const char *t, int r, int g, int b)
     text(320.0f - ((float)n * 4.0f - 1.0f) * s / 2.0f, y, s, t, r, g, b);
 }
 
-/* ---------- game ---------- */
-static void placeOrb(void)
+static const char *blkLabel(int id)
 {
-    int guard = 0;
-    orbCount++;
-    bonusOrb = (orbCount % 3 == 0) ? 1 : 0;
-    do {
-        ox = AX1 + 10 + rand() % (AX2 - AX1 - 30);
-        oy = AY1 + 10 + rand() % (AY2 - AY1 - 30);
-        guard++;
-    } while (guard < 64 && (abs(ox - (int)px) + abs(oy - (int)py) < 200));
-}
-
-static void newGame(void)
-{
-    int i;
-    srand((unsigned int)(ticks ? ticks : 1));
-    px = 313.0f;
-    py = 240.0f;
-    p2x = 340.0f;
-    p2y = 240.0f;
-    score = tapeLen = warpT = dashT = dashActiveT = 0;
-    freezeT = freezeActiveT = pulseT = pulseActiveT = 0;
-    p2SafeT = p2WarpT = p2DashT = p2DashActiveT = 0;
-    combo = comboT = orbCount = bonusOrb = 0;
-    safeT = 60;
-    for (i = 0; i < MAXG; i++) {
-        ghost[i].len = 0;
-        ghost[i].age = 0;
-    }
-    placeOrb();
-    state = PLAY;
-}
-
-static int ghostCount(void)
-{
-    return score < MAXG ? score : MAXG;
-}
-
-static Pt ghostPos(const Ghost *g)
-{
-    Pt out = { 0, 0 };
-    if (!g || g->len <= 0) return out;
-    if (g->len == 1) return g->p[0];
-    {
-        int period = 2 * (g->len - 1);
-        int i = g->age % period;
-        if (i >= g->len) i = period - i;
-        return g->p[i];
+    switch (id) {
+        case BLK_MOVE_RX: return "MOVE +10 X";
+        case BLK_MOVE_LX: return "MOVE -10 X";
+        case BLK_MOVE_DY: return "MOVE +10 Y";
+        case BLK_MOVE_UY: return "MOVE -10 Y";
+        case BLK_BOUNCE:  return "BOUNCE EDGE";
+        default:          return "BLOCK";
     }
 }
 
-static void die(void)
+static void blkColor(int id, int *r, int *g, int *b)
 {
-    if (score > best) best = score;
-    dashActiveT = 0;
-    p2DashActiveT = 0;
-    freezeActiveT = 0;
-    pulseActiveT = 0;
-    combo = 0;
-    comboT = 0;
-    state = OVER;
+    switch (id) {
+        case BLK_MOVE_RX:
+        case BLK_MOVE_LX:
+        case BLK_MOVE_DY:
+        case BLK_MOVE_UY: *r = 60;  *g = 150; *b = 255; break;
+        case BLK_BOUNCE:  *r = 220; *g = 110; *b = 255; break;
+        default:          *r = 120; *g = 120; *b = 120; break;
+    }
 }
 
-static void update(float dx, float dy, float p2dx, float p2dy,
-                   int warp, int dash, int freeze, int pulse,
-                   int p2warp, int p2dash, int p2freeze, int p2pulse)
+/* ---------- Project & VM Logic ---------- */
+static void resetNewProject(void)
 {
-    int i;
-    float spd = SPEED + (combo > 1 ? (float)(combo - 1) * 0.14f : 0.0f);
-    float p2spd = SPEED + (combo > 1 ? (float)(combo - 1) * 0.14f : 0.0f);
+    spX = (ARENA_X1 + ARENA_X2) * 0.5f - (float)spSize * 0.5f;
+    spY = (ARENA_Y1 + ARENA_Y2) * 0.5f - (float)spSize * 0.5f;
+    spVx = 2.0f;
+    spVy = 1.5f;
+    progLen = 0;
+    running = 0;
+    pc = 0;
+    stepTick = 0;
+}
 
-    if (dx != 0.0f && dy != 0.0f) {
-        dx *= 0.7071f;
-        dy *= 0.7071f;
+static void addBlock(int blkId)
+{
+    if (progLen < MAX_BLOCKS) {
+        prog[progLen++] = blkId;
     }
-    if (p2dx != 0.0f && p2dy != 0.0f) {
-        p2dx *= 0.7071f;
-        p2dy *= 0.7071f;
-    }
+}
 
-    if (dash && !dashT && !dashActiveT) {
-        dashActiveT = DASH_DUR;
-        dashT = DASH_CD;
+static void execOneBlock(int blkId)
+{
+    if (blkId == BLK_MOVE_RX) {
+        spX += 10.0f;
+        spVx = 2.0f;
+    } else if (blkId == BLK_MOVE_LX) {
+        spX -= 10.0f;
+        spVx = -2.0f;
+    } else if (blkId == BLK_MOVE_DY) {
+        spY += 10.0f;
+        spVy = 2.0f;
+    } else if (blkId == BLK_MOVE_UY) {
+        spY -= 10.0f;
+        spVy = -2.0f;
+    } else if (blkId == BLK_BOUNCE) {
+        if (spX < ARENA_X1) { spX = ARENA_X1; spVx = -spVx; }
+        if (spX > ARENA_X2 - (float)spSize) { spX = ARENA_X2 - (float)spSize; spVx = -spVx; }
+        if (spY < ARENA_Y1) { spY = ARENA_Y1; spVy = -spVy; }
+        if (spY > ARENA_Y2 - (float)spSize) { spY = ARENA_Y2 - (float)spSize; spVy = -spVy; }
     }
-    if (p2Active && p2dash && !p2DashT && !p2DashActiveT) {
-        p2DashActiveT = DASH_DUR;
-        p2DashT = DASH_CD;
-    }
+}
 
-    if ((freeze || (p2Active && p2freeze)) && !freezeT && !freezeActiveT) {
-        freezeActiveT = FREEZE_DUR;
-        freezeT = FREEZE_CD;
-    }
-
-    if ((pulse || (p2Active && p2pulse)) && !pulseT && !pulseActiveT) {
-        pulseActiveT = PULSE_DUR;
-        pulseT = PULSE_CD;
-        if (safeT < 15) safeT = 15;
-        if (p2Active && p2SafeT < 15) p2SafeT = 15;
-    }
-
-    if (dashActiveT > 0) {
-        spd *= DASH_MULT;
-        dashActiveT--;
-        if (dx == 0.0f && dy == 0.0f) dx = 1.0f;
-    }
-    if (p2Active && p2DashActiveT > 0) {
-        p2spd *= DASH_MULT;
-        p2DashActiveT--;
-        if (p2dx == 0.0f && p2dy == 0.0f) p2dx = -1.0f;
-    }
-
-    px += dx * spd;
-    py += dy * spd;
-    if (px < (float)AX1) px = (float)AX1;
-    if (py < (float)AY1) py = (float)AY1;
-    if (px > (float)(AX2 - SIZE)) px = (float)(AX2 - SIZE);
-    if (py > (float)(AY2 - SIZE)) py = (float)(AY2 - SIZE);
-
-    if (p2Active) {
-        p2x += p2dx * p2spd;
-        p2y += p2dy * p2spd;
-        if (p2x < (float)AX1) p2x = (float)AX1;
-        if (p2y < (float)AY1) p2y = (float)AY1;
-        if (p2x > (float)(AX2 - SIZE)) p2x = (float)(AX2 - SIZE);
-        if (p2y > (float)(AY2 - SIZE)) p2y = (float)(AY2 - SIZE);
-    }
-
-    if (freezeActiveT > 0) {
-        freezeActiveT--;
-    } else {
-        for (i = 0; i < ghostCount(); i++) ghost[i].age++;
-    }
-
-    if (pulseActiveT > 0) {
-        pulseActiveT--;
-        for (i = 0; i < ghostCount(); i++) {
-            Pt p = ghostPos(&ghost[i]);
-            int hitP1 = (abs((int)p.x - (int)px) < 58 && abs((int)p.y - (int)py) < 58);
-            int hitP2 = p2Active && (abs((int)p.x - (int)p2x) < 58 && abs((int)p.y - (int)p2y) < 58);
-            if ((hitP1 || hitP2) && ghost[i].len > 1) {
-                int period = 2 * (ghost[i].len - 1);
-                ghost[i].age = (ghost[i].age + 5) % period;
-            }
-        }
-    }
-
-    if (safeT > 0) safeT--;
-    if (p2SafeT > 0) p2SafeT--;
-    if (warpT > 0) warpT--;
-    if (p2WarpT > 0) p2WarpT--;
-    if (dashT > 0) dashT--;
-    if (p2DashT > 0) p2DashT--;
-    if (freezeT > 0) freezeT--;
-    if (pulseT > 0) pulseT--;
-    if (comboT > 0) {
-        comboT--;
-        if (comboT == 0) combo = 0;
-    }
-
-    if (warp && !warpT && score > 0) {
-        Pt p = ghostPos(&ghost[(score - 1) % MAXG]);
-        px = (float)p.x;
-        py = (float)p.y;
-        safeT = 60;
-        warpT = WARP_CD;
-    }
-    if (p2Active && p2warp && !p2WarpT && score > 0) {
-        Pt p = ghostPos(&ghost[(score - 1) % MAXG]);
-        p2x = (float)p.x;
-        p2y = (float)p.y;
-        p2SafeT = 60;
-        p2WarpT = WARP_CD;
-    }
-
-    if (tapeLen >= TAPE) {
-        die();
+static void stepVM(void)
+{
+    if (!running || progLen <= 0) {
+        running = 0;
         return;
     }
-    tape[tapeLen].x = (short)px;
-    tape[tapeLen].y = (short)py;
-    tapeLen++;
+    stepTick++;
+    if (stepTick >= 6) {
+        stepTick = 0;
+        if (pc >= progLen) pc = 0;
+        execOneBlock(prog[pc]);
+        pc++;
+        if (pc >= progLen) pc = 0;
+    }
+}
 
-    if ((abs((int)px + 7 - (ox + 5)) < 12 && abs((int)py + 7 - (oy + 5)) < 12) ||
-        (p2Active && abs((int)p2x + 7 - (ox + 5)) < 12 && abs((int)p2y + 7 - (oy + 5)) < 12)) {
-        Ghost *g = &ghost[score % MAXG];
-        int pts;
-        for (i = 0; i < tapeLen; i++) g->p[i] = tape[i];
-        g->len = tapeLen;
-        g->age = 0;
+/* ---------- UI Hit Testing & Click Handling ---------- */
+static int hitRect(float x, float y, float w, float h)
+{
+    return (curX >= x && curX <= x + w && curY >= y && curY <= y + h);
+}
 
-        combo++;
-        if (combo > 5) combo = 5;
-        comboT = COMBO_WIN;
-        pts = combo * (bonusOrb ? 2 : 1);
-        score += pts;
-
-        tapeLen -= (combo * 25) + (bonusOrb ? 60 : 0);
-        if (tapeLen < 0) tapeLen = 0;
-
-        safeT = 45;
-        if (p2Active) p2SafeT = 45;
-        placeOrb();
+static void handleClick(void)
+{
+    if (screen == SCR_HOME) {
+        /* NEW PROJECT button */
+        if (hitRect(180.0f, 200.0f, 280.0f, 54.0f)) {
+            resetNewProject();
+            screen = SCR_EDITOR;
+        }
+        return;
     }
 
-    if (!safeT && !dashActiveT) {
-        for (i = 0; i < ghostCount(); i++) {
-            Pt p = ghostPos(&ghost[i]);
-            if (abs((int)p.x - (int)px) < 11 && abs((int)p.y - (int)py) < 11) {
-                die();
+    if (screen == SCR_EDITOR) {
+        int i;
+        /* Palette blocks (left column) */
+        for (i = 0; i < BLK_COUNT; i++) {
+            float by = 76.0f + (float)i * 34.0f;
+            if (hitRect(16.0f, by, 196.0f, 26.0f)) {
+                addBlock(i);
                 return;
             }
         }
-    }
 
-    if (p2Active && !p2SafeT && !p2DashActiveT) {
-        for (i = 0; i < ghostCount(); i++) {
-            Pt p = ghostPos(&ghost[i]);
-            if (abs((int)p.x - (int)p2x) < 11 && abs((int)p.y - (int)p2y) < 11) {
-                die();
+        /* Script stack list (click a block in stack to remove it) */
+        for (i = 0; i < progLen; i++) {
+            float sy = 258.0f + (float)i * 16.0f;
+            if (sy + 14.0f < 432.0f && hitRect(16.0f, sy, 196.0f, 14.0f)) {
+                int j;
+                for (j = i; j < progLen - 1; j++) prog[j] = prog[j + 1];
+                progLen--;
+                if (pc >= progLen) pc = 0;
                 return;
             }
+        }
+
+        /* Top bar controls: RUN/STOP, CLEAR, BACK */
+        if (hitRect(16.0f, 16.0f, 110.0f, 34.0f)) {
+            running = !running;
+            if (running && progLen > 0) pc = 0;
+            return;
+        }
+        if (hitRect(136.0f, 16.0f, 110.0f, 34.0f)) {
+            progLen = 0;
+            running = 0;
+            pc = 0;
+            return;
+        }
+        if (hitRect(516.0f, 16.0f, 100.0f, 34.0f)) {
+            running = 0;
+            screen = SCR_HOME;
+            return;
         }
     }
 }
 
-static void drawArena25D(void)
+/* ---------- Drawing ---------- */
+static void drawCursor(void)
 {
-    int row, col;
-    int br = freezeActiveT > 0 ? 45 : 35;
-    int bg = freezeActiveT > 0 ? 150 : 40;
-    int bb = freezeActiveT > 0 ? 195 : 85;
-
-    for (row = 0; row <= 8; row++) {
-        float ly = (float)AY1 + (float)row * (float)(AY2 - AY1) / 8.0f;
-        float lx, rx, sy, sc;
-        project25D((float)AX1, ly, &lx, &sy, &sc);
-        project25D((float)AX2, ly, &rx, &sy, &sc);
-        box(lx, sy, rx - lx, (row == 0 || row == 8) ? 3.0f : 1.5f, br, bg, bb);
-    }
-
-    for (col = 0; col <= 10; col++) {
-        float lx = (float)AX1 + (float)col * (float)(AX2 - AX1) / 10.0f;
-        int seg;
-        for (seg = 0; seg < 16; seg++) {
-            float y0 = (float)AY1 + (float)seg * (float)(AY2 - AY1) / 16.0f;
-            float y1 = (float)AY1 + (float)(seg + 1) * (float)(AY2 - AY1) / 16.0f;
-            float sx0, sy0, sc0, sx1, sy1, sc1;
-            project25D(lx, y0, &sx0, &sy0, &sc0);
-            project25D(lx, y1, &sx1, &sy1, &sc1);
-            box((sx0 + sx1) * 0.5f, sy0, (col == 0 || col == 10) ? 3.0f : 1.5f,
-                sy1 - sy0 + 1.0f, br, bg, bb);
+    int overClick = 0;
+    if (screen == SCR_HOME && hitRect(180.0f, 200.0f, 280.0f, 54.0f)) {
+        overClick = 1;
+    } else if (screen == SCR_EDITOR) {
+        int i;
+        if (hitRect(16.0f, 16.0f, 110.0f, 34.0f) ||
+            hitRect(136.0f, 16.0f, 110.0f, 34.0f) ||
+            hitRect(516.0f, 16.0f, 100.0f, 34.0f)) overClick = 1;
+        for (i = 0; i < BLK_COUNT; i++) {
+            if (hitRect(16.0f, 76.0f + (float)i * 34.0f, 196.0f, 26.0f)) overClick = 1;
         }
     }
 
-    {
-        float lx, rx, sy, sc;
-        project25D((float)AX1, (float)AY1, &lx, &sy, &sc);
-        project25D((float)AX2, (float)AY1, &rx, &sy, &sc);
-        box(lx, sy - 14.0f, rx - lx, 14.0f, br + 25, bg + 30, bb + 45);
+    /* Cursor pointer */
+    box(curX + 2.0f, curY + 2.0f, 12.0f, 12.0f, 0, 0, 0);
+    box(curX, curY, 12.0f, 12.0f, overClick ? 120 : 255, 255, overClick ? 140 : 80);
+    box(curX + 3.0f, curY + 3.0f, 6.0f, 6.0f, 20, 20, 30);
+}
+
+static void drawHome(void)
+{
+    int hov = hitRect(180.0f, 200.0f, 280.0f, 54.0f);
+    center(72.0f, 10.0f, "SCRATCH MINI", 80, 220, 255);
+    center(125.0f, 3.5f, "STICK OR DPAD MOVE   X SELECT", 190, 205, 230);
+    center(152.0f, 3.0f, "NO SAVE MODE  RESETS ON REBOOT", 255, 130, 150);
+
+    /* NEW PROJECT button */
+    block25D(180.0f, 200.0f, 280.0f, 54.0f, hov ? 6.0f : 4.0f,
+             hov ? 90 : 45, hov ? 210 : 140, hov ? 130 : 230);
+    center(217.0f, 5.0f, "NEW PROJECT", 255, 255, 255);
+}
+
+static void drawEditor(void)
+{
+    int i;
+
+    /* Top control bar */
+    box(16.0f, 16.0f, 110.0f, 34.0f, running ? 220 : 50, running ? 80 : 185, 95);
+    text(36.0f, 26.0f, 3.5f, running ? "STOP" : "RUN", 255, 255, 255);
+
+    box(136.0f, 16.0f, 110.0f, 34.0f, 170, 95, 45);
+    text(154.0f, 26.0f, 3.5f, "CLEAR", 255, 255, 255);
+
+    text(264.0f, 26.0f, 3.0f, "NO SAVE", 255, 140, 150);
+
+    box(516.0f, 16.0f, 100.0f, 34.0f, 75, 75, 110);
+    text(538.0f, 26.0f, 3.5f, "BACK", 255, 255, 255);
+
+    /* Block Palette (X clicks to add) */
+    text(16.0f, 60.0f, 2.5f, "BLOCKS (X TO ADD)", 170, 210, 255);
+    for (i = 0; i < BLK_COUNT; i++) {
+        float by = 76.0f + (float)i * 34.0f;
+        int r, g, b;
+        int hov = hitRect(16.0f, by, 196.0f, 26.0f);
+        blkColor(i, &r, &g, &b);
+        block25D(16.0f, by, 196.0f, 26.0f, hov ? 4.0f : 2.0f,
+                 hov ? r + 30 : r, hov ? g + 30 : g, hov ? b + 30 : b);
+        text(24.0f, by + 8.0f, 2.5f, blkLabel(i), 255, 255, 255);
     }
+
+    /* Active Script Stack */
+    text(16.0f, 244.0f, 2.5f, "SCRIPT (X TO REMOVE)", 255, 215, 90);
+    for (i = 0; i < progLen; i++) {
+        float sy = 258.0f + (float)i * 16.0f;
+        int r, g, b;
+        if (sy + 14.0f >= 432.0f) break;
+        blkColor(prog[i], &r, &g, &b);
+        if (running && i == (pc > 0 ? pc - 1 : 0)) {
+            box(13.0f, sy - 1.0f, 202.0f, 15.0f, 255, 240, 110);
+        }
+        box(16.0f, sy, 196.0f, 13.0f, r, g, b);
+        text(22.0f, sy + 3.0f, 2.0f, blkLabel(prog[i]), 255, 255, 255);
+    }
+
+    /* Stage / Arena */
+    box(ARENA_X1 - 3.0f, ARENA_Y1 - 3.0f,
+        ARENA_X2 - ARENA_X1 + 6.0f, ARENA_Y2 - ARENA_Y1 + 6.0f, 45, 55, 95);
+    box(ARENA_X1, ARENA_Y1,
+        ARENA_X2 - ARENA_X1, ARENA_Y2 - ARENA_Y1, 14, 18, 34);
+    text(ARENA_X1 + 8.0f, ARENA_Y1 + 8.0f, 2.5f, "STAGE", 120, 150, 190);
+
+    /* Sprite in 2.5D style */
+    block25D(spX, spY, (float)spSize, (float)spSize, 6.0f, 80, 225, 255);
 }
 
 static void draw(void)
 {
-    char s[32];
-    int i;
-    gsKit_clear(gs, GS_SETREG_RGBAQ(6, 6, 20, 0x80, 0));
-
-    if (state == TITLE) {
-        center(44.0f, 13.0f, "PAST SELF 3D", 80, 220, 255);
-        center(145.0f, 4.0f, "GRAB ORBS BEFORE THE BAR EMPTIES", 255, 255, 255);
-        center(175.0f, 4.0f, "EVERY ORB SPAWNS A 3D GHOST OF YOUR PATH", 255, 90, 160);
-        center(205.0f, 4.0f, "X WARP   SQUARE DASH   O PULSE", 255, 210, 60);
-        center(235.0f, 4.0f, "TRIANGLE FREEZE   L1 2P PAD   SELECT PAUSE", 120, 240, 255);
-        center(265.0f, 4.0f, "2 DUALSHOCK PADS: PORT 1 P1  PORT 2 P2", 120, 255, 140);
-        center(348.0f, 6.0f, "PRESS START", 255, 255, 255);
-        return;
-    }
-
-    drawArena25D();
-
-    for (i = 0; i < ghostCount(); i++) {
-        int newest = (i == (score - 1) % MAXG);
-        int step;
-        for (step = 0; step < ghost[i].len; step += 14) {
-            float sx, sy, sc;
-            project25D((float)ghost[i].p[step].x + 7.0f,
-                       (float)ghost[i].p[step].y + 7.0f, &sx, &sy, &sc);
-            box(sx, sy, 3.0f * sc, 2.0f * sc,
-                newest ? 110 : 45,
-                newest ? 80 : 28,
-                newest ? 45 : 80);
-        }
-    }
-
-    if (pulseActiveT > 0) {
-        float rad = (float)((PULSE_DUR - pulseActiveT) * 4 + 12);
-        float sx0, sy0, sc0, sx1, sy1, sc1;
-        project25D(px + 7.0f - rad, py + 7.0f - rad, &sx0, &sy0, &sc0);
-        project25D(px + 7.0f + rad, py + 7.0f + rad, &sx1, &sy1, &sc1);
-        box(sx0, sy0, sx1 - sx0, 2.5f, 120, 255, 220);
-        box(sx0, sy1, sx1 - sx0, 2.5f, 120, 255, 220);
-    }
-
-    {
-        int bobStep = (ticks % 40) - 20;
-        float bob = (float)(20 - abs(bobStep)) * 0.25f + 4.0f;
-        if (bonusOrb) {
-            block3D((float)ox - 1.0f, (float)oy - 1.0f, 12.0f, 12.0f, 9.0f, bob, 80, 255, 230);
-        } else {
-            block3D((float)ox, (float)oy, 10.0f, 10.0f, 8.0f, bob, 255, 225, 60);
-        }
-    }
-
-    for (i = 0; i < ghostCount(); i++) {
-        int newest = (i == (score - 1) % MAXG);
-        Pt p = ghostPos(&ghost[i]);
-        int gr = freezeActiveT > 0 ? 90 : 215;
-        int gg = freezeActiveT > 0 ? 185 : (newest ? 150 : 50);
-        int gb = freezeActiveT > 0 ? 255 : (newest ? 65 : 135);
-        block3D((float)p.x, (float)p.y, (float)SIZE, (float)SIZE, 12.0f, 0.0f, gr, gg, gb);
-    }
-
-    if (dashActiveT > 0) {
-        block3D(px - 2.0f, py - 2.0f, (float)SIZE + 4.0f, (float)SIZE + 4.0f,
-                16.0f, 2.0f, 130, 255, 200);
-    } else if (!safeT || (safeT / 4) % 2) {
-        block3D(px, py, (float)SIZE, (float)SIZE, 14.0f, 0.0f, 80, 220, 255);
-    } else {
-        block3D(px + 3.0f, py + 3.0f, (float)(SIZE - 6), (float)(SIZE - 6),
-                10.0f, 0.0f, 80, 220, 255);
-    }
-
-    if (p2Active) {
-        if (p2DashActiveT > 0) {
-            block3D(p2x - 2.0f, p2y - 2.0f, (float)SIZE + 4.0f, (float)SIZE + 4.0f,
-                    16.0f, 2.0f, 255, 220, 120);
-        } else if (!p2SafeT || (p2SafeT / 4) % 2) {
-            block3D(p2x, p2y, (float)SIZE, (float)SIZE, 14.0f, 0.0f, 120, 255, 140);
-        } else {
-            block3D(p2x + 3.0f, p2y + 3.0f, (float)(SIZE - 6), (float)(SIZE - 6),
-                    10.0f, 0.0f, 120, 255, 140);
-        }
-    }
-
-    snprintf(s, sizeof s, "SCORE %d", score);
-    text(20.0f, 10.0f, 3.5f, s, 255, 255, 255);
-
-    if (combo > 1) {
-        snprintf(s, sizeof s, "X%d", combo);
-        text(155.0f, 10.0f, 3.5f, s, 120, 255, 180);
-    }
-
-    text(210.0f, 8.0f, 2.5f, "WRP", (warpT || !score) ? 80 : 255, (warpT || !score) ? 80 : 210, 60);
-    box(255.0f, 10.0f, (float)((WARP_CD - warpT) * 70 / WARP_CD), 6.0f, 255, 210, 60);
-
-    text(210.0f, 20.0f, 2.5f, "DSH", dashT ? 80 : 120, dashT ? 80 : 240, dashT ? 80 : 180);
-    box(255.0f, 22.0f, (float)((DASH_CD - dashT) * 70 / DASH_CD), 6.0f, 120, 240, 180);
-
-    text(340.0f, 8.0f, 2.5f, "FRZ", freezeT ? 80 : 90, freezeT ? 80 : 200, freezeT ? 80 : 255);
-    box(385.0f, 10.0f, (float)((FREEZE_CD - freezeT) * 70 / FREEZE_CD), 6.0f, 90, 200, 255);
-
-    text(340.0f, 20.0f, 2.5f, "PLS", pulseT ? 80 : 120, pulseT ? 80 : 255, pulseT ? 80 : 220);
-    box(385.0f, 22.0f, (float)((PULSE_CD - pulseT) * 70 / PULSE_CD), 6.0f, 120, 255, 220);
-
-    if (p2Active) {
-        text(462.0f, 24.0f, 2.5f, "P1+P2", 120, 255, 140);
-    }
-
-    snprintf(s, sizeof s, "BEST %d", best);
-    text(500.0f, 10.0f, 3.5f, s, 160, 160, 160);
-
-    box(20.0f, 48.0f, (float)((TAPE - tapeLen) * 600 / TAPE), 8.0f,
-        tapeLen > TAPE - 180 ? 255 : 80,
-        tapeLen > TAPE - 180 ? 60 : 220, 120);
-
-    if (state == PAUSED) {
-        box(150.0f, 165.0f, 340.0f, 118.0f, 0, 0, 0);
-        center(185.0f, 8.0f, "PAUSED", 255, 210, 60);
-        center(245.0f, 4.0f, "SELECT RESUME  START RESTART", 255, 255, 255);
-    } else if (state == OVER) {
-        box(150.0f, 160.0f, 340.0f, 130.0f, 0, 0, 0);
-        center(180.0f, 8.0f, "GAME OVER", 255, 90, 160);
-        center(250.0f, 4.0f, "PRESS START", 255, 255, 255);
-    }
+    gsKit_clear(gs, GS_SETREG_RGBAQ(8, 10, 22, 0x80, 0));
+    if (screen == SCR_HOME) drawHome();
+    else drawEditor();
+    drawCursor();
 }
 
-/* ---------- system ---------- */
+/* ---------- PS2 System & DualShock Input ---------- */
 static void initSystem(void)
 {
     SifInitRpc(0);
@@ -532,8 +354,7 @@ static void initSystem(void)
         SleepThread();
 
     padInit(0);
-    padPortOpen(0, 0, padBuf1);
-    padPortOpen(1, 0, padBuf2);
+    padPortOpen(0, 0, padBuf);
 
     gs = gsKit_init_global();
     gs->PSM = GS_PSM_CT24;
@@ -547,85 +368,55 @@ static void initSystem(void)
     gsKit_mode_switch(gs, GS_ONESHOT);
 }
 
-static void readPad(int port, int *analogAsked, struct padButtonStatus *b,
-                    u32 *down, float *dx, float *dy)
-{
-    int st = padGetState(port, 0);
-    *down = 0;
-    *dx = 0.0f;
-    *dy = 0.0f;
-
-    if (st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) {
-        if (!(*analogAsked)) {
-            padSetMainMode(port, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
-            *analogAsked = 1;
-        } else if (padRead(port, 0, b) != 0) {
-            *down = 0xffffu ^ b->btns;
-            if ((b->mode >> 4) == 0x7) {
-                if (b->ljoy_h < 64) *dx = -1.0f;
-                if (b->ljoy_h > 192) *dx = 1.0f;
-                if (b->ljoy_v < 64) *dy = -1.0f;
-                if (b->ljoy_v > 192) *dy = 1.0f;
-            }
-            if (*down & PAD_LEFT) *dx = -1.0f;
-            if (*down & PAD_RIGHT) *dx = 1.0f;
-            if (*down & PAD_UP) *dy = -1.0f;
-            if (*down & PAD_DOWN) *dy = 1.0f;
-        }
-    }
-}
-
 int main(int argc, char *argv[])
 {
-    struct padButtonStatus b1, b2;
-    u32 old1 = 0, old2 = 0;
-    int analogAsked1 = 0, analogAsked2 = 0;
+    struct padButtonStatus b;
+    u32 old = 0;
+    int analogAsked = 0;
     (void)argc;
     (void)argv;
     initSystem();
 
     for (;;) {
-        u32 down1 = 0, hit1, down2 = 0, hit2;
-        float dx1 = 0.0f, dy1 = 0.0f, dx2 = 0.0f, dy2 = 0.0f;
+        u32 down = 0, hit;
+        float vx = 0.0f, vy = 0.0f;
+        int st = padGetState(0, 0);
 
-        readPad(0, &analogAsked1, &b1, &down1, &dx1, &dy1);
-        readPad(1, &analogAsked2, &b2, &down2, &dx2, &dy2);
-
-        hit1 = down1 & ~old1;
-        hit2 = down2 & ~old2;
-        old1 = down1;
-        old2 = down2;
-
-        if (state == PLAY) {
-            ticks++;
-            if ((hit1 & PAD_SELECT) || (hit2 & PAD_SELECT)) {
-                state = PAUSED;
-            } else {
-                if ((hit1 & PAD_L1) || (hit2 & PAD_START)) {
-                    p2Active = !p2Active;
-                    if (p2Active) {
-                        p2x = px + 24.0f;
-                        p2y = py;
-                        if (p2x > (float)(AX2 - SIZE)) p2x = px - 24.0f;
-                        p2SafeT = 60;
-                    }
+        if (st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) {
+            if (!analogAsked) {
+                padSetMainMode(0, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
+                analogAsked = 1;
+            } else if (padRead(0, 0, &b) != 0) {
+                down = 0xffffu ^ b.btns;
+                if ((b.mode >> 4) == 0x7) {
+                    if (b.ljoy_h < 64) vx = -1.0f;
+                    else if (b.ljoy_h > 192) vx = 1.0f;
+                    if (b.ljoy_v < 64) vy = -1.0f;
+                    else if (b.ljoy_v > 192) vy = 1.0f;
                 }
-                update(dx1, dy1, dx2, dy2,
-                       (hit1 & PAD_CROSS) != 0,
-                       (hit1 & PAD_SQUARE) != 0,
-                       (hit1 & PAD_TRIANGLE) != 0,
-                       (hit1 & PAD_CIRCLE) != 0,
-                       (hit2 & PAD_CROSS) != 0,
-                       (hit2 & PAD_SQUARE) != 0,
-                       (hit2 & PAD_TRIANGLE) != 0,
-                       (hit2 & PAD_CIRCLE) != 0);
+                if (down & PAD_LEFT) vx = -1.0f;
+                if (down & PAD_RIGHT) vx = 1.0f;
+                if (down & PAD_UP) vy = -1.0f;
+                if (down & PAD_DOWN) vy = 1.0f;
             }
-        } else if (state == PAUSED) {
-            if ((hit1 & PAD_SELECT) || (hit2 & PAD_SELECT)) state = PLAY;
-            else if ((hit1 & PAD_START) || (hit2 & PAD_START)) newGame();
-        } else {
-            ticks++;
-            if ((hit1 & PAD_START) || (hit2 & PAD_START)) newGame();
+        }
+
+        hit = down & ~old;
+        old = down;
+
+        curX += vx * 4.5f;
+        curY += vy * 4.5f;
+        if (curX < 4.0f) curX = 4.0f;
+        if (curX > 624.0f) curX = 624.0f;
+        if (curY < 4.0f) curY = 4.0f;
+        if (curY > 432.0f) curY = 432.0f;
+
+        if (hit & PAD_CROSS) {
+            handleClick();
+        }
+
+        if (screen == SCR_EDITOR) {
+            stepVM();
         }
 
         draw();
