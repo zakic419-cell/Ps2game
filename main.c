@@ -1,9 +1,9 @@
-/* SCRATCH MINI ENGINE v7 (NO SAVE) - PS2 gsKit + libpad
+/* SCRATCH MINI ENGINE v11 UI POLISH & IN-APP HELP (NO SAVE) - PS2 gsKit + libpad
    Everything lives in RAM and resets on reboot.
    - Left Analog Stick moves virtual cursor; X selects/clicks; TRIANGLE undoes/pops last block.
-   - D-Pad (Up/Down/Left/Right) cycles/selects blocks & moves across columns.
-   - START runs/stops script; SELECT toggles Fullscreen Stage.
-   - Clean blocks: IF X menu, IF condition + sub-block, END block. */
+   - D-Pad (Up/Down/Left/Right) navigates palette & pages; L1/R1 switch category pages directly.
+   - HELP button in editor toggles an instant block guide card explaining the selected/hovered block.
+   - Preserves full Scratch block set, DualShock IF triggers, conditions, actions, pen, clones & HUD. */
 #include <tamtypes.h>
 #include <kernel.h>
 #include <sifrpc.h>
@@ -14,128 +14,203 @@
 #include <dmaKit.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#define MAX_BLOCKS   24
-#define BASE_AX1     230.0f
+#define MAX_BLOCKS   48
+#define MAX_TRAIL    32
+#define MAX_CLONES   8
+#define BASE_AX1     232.0f
 #define BASE_AY1     76.0f
 #define BASE_AX2     616.0f
 #define BASE_AY2     412.0f
+#define PAGE_SIZE    16
 
 enum {
-    /* Motion blocks (Blue) */
-    BLK_MOVE_RX = 0,     /* X + 10 */
-    BLK_MOVE_LX,         /* X - 10 */
-    BLK_MOVE_DY,         /* Y + 10 */
-    BLK_MOVE_UY,         /* Y - 10 */
-    BLK_STICK_STEP,      /* STICK MOVE */
-    BLK_BOUNCE,          /* BOUNCE EDGE */
+    /* 1) MOTION (Blue) */
+    BLK_MOVE_10 = 0,     /* MOVE 10 */
+    BLK_MOVE_BACK,       /* MOVE -10 */
+    BLK_DASH_24,         /* DASH 24 */
+    BLK_TURN_CW,         /* TURN R 90 */
+    BLK_TURN_CCW,        /* TURN L 90 */
+    BLK_POINT_R,         /* POINT 0 */
+    BLK_POINT_U,         /* POINT UP */
+    BLK_POINT_CURSOR,    /* POINT CUR */
     BLK_GOTO_CENTER,     /* GO CENTER */
-    BLK_RAND_POS,        /* RANDOM POS */
-    BLK_STEP_DIR,        /* STEP DIR */
-    BLK_TURN_CW,         /* TURN CW */
+    BLK_GOTO_RAND,       /* GO RANDOM */
+    BLK_GOTO_CURSOR,     /* GO CURSOR */
+    BLK_CHANGE_X,        /* CHG X +10 */
+    BLK_CHANGE_Y,        /* CHG Y +10 */
+    BLK_SET_X0,          /* SET X 0 */
+    BLK_SET_Y0,          /* SET Y 0 */
+    BLK_BOUNCE_EDGE,     /* EDGE BOUNCE */
 
-    /* Looks blocks (Purple) */
-    BLK_NEXT_COLOR,      /* NEXT COLOR */
-    BLK_GROW_SIZE,       /* SIZE + 4 */
-    BLK_SHRINK_SIZE,     /* SIZE - 4 */
+    /* 2) LOOKS (Purple) */
+    BLK_SAY_HELLO,       /* SAY HELLO */
+    BLK_SAY_SCORE,       /* SAY SCORE */
+    BLK_SAY_CLEAR,       /* CLEAR SAY */
+    BLK_NEXT_COSTUME,    /* NEXT COST */
+    BLK_NEXT_COLOR,      /* CHG COLOR */
+    BLK_RAND_COLOR,      /* RAND COLOR */
+    BLK_SIZE_UP,         /* SIZE +4 */
+    BLK_SIZE_DOWN,       /* SIZE -4 */
+    BLK_SIZE_100,        /* SIZE 100% */
+    BLK_SHOW,            /* SHOW */
+    BLK_HIDE,            /* HIDE */
     BLK_TOGGLE_VIS,      /* SHOW/HIDE */
 
-    /* Control / Condition / End blocks (Yellow / Gold) */
-    BLK_IF_X,            /* IF X -> opens action picker for X */
-    BLK_IF_COND,         /* IF -> opens condition picker + action picker */
-    BLK_END,             /* END -> marks end of conditional / loop segment */
-    BLK_WAIT_SHORT,      /* WAIT 6F */
-    BLK_WAIT_LONG,       /* WAIT 18F */
-    BLK_REPEAT_BOOST,    /* REPEAT 3X */
-    BLK_REPEAT_SPIN,     /* SPIN 4X */
-    BLK_SET_X_LEFT,      /* GO LEFT */
-    BLK_SET_X_RIGHT,     /* GO RIGHT */
-    BLK_SET_Y_TOP,       /* GO TOP */
-    BLK_SET_Y_BOT,       /* GO BOTTOM */
-    BLK_SIZE_RESET,      /* SIZE 20 */
-    BLK_SHOW_SPRITE,     /* SHOW */
-    BLK_HIDE_SPRITE,     /* HIDE */
-    BLK_COUNT_STEP,      /* CNT + 1 STEP */
+    /* 3) PEN & FX (Teal / Pink) */
+    BLK_PEN_DOWN,        /* PEN DOWN */
+    BLK_PEN_UP,          /* PEN UP */
+    BLK_PEN_CLEAR,       /* ERASE ALL */
+    BLK_STAMP,           /* STAMP */
+    BLK_FX_FLASH,        /* FX FLASH */
+    BLK_FX_SHAKE,        /* FX SHAKE */
+
+    /* 4) EVENTS & DUALSHOCK BUTTONS (Gold) */
+    BLK_IF_X,            /* WHEN X */
+    BLK_IF_SQ,           /* WHEN SQ */
+    BLK_IF_TRI,          /* WHEN TRI */
+    BLK_IF_CIR,          /* WHEN CIR */
+    BLK_IF_L1,           /* WHEN L1 */
+    BLK_IF_R1,           /* WHEN R1 */
+    BLK_IF_L2,           /* WHEN L2 */
+    BLK_IF_R2,           /* WHEN R2 */
+    BLK_IF_UP,           /* WHEN UP */
+    BLK_IF_DOWN,         /* WHEN DOWN */
+    BLK_IF_LEFT,         /* WHEN LEFT */
+    BLK_IF_RIGHT,        /* WHEN RIGHT */
+    BLK_STICK_CTRL,      /* STICK MOVE */
+    BLK_BROADCAST,       /* BROADCAST */
+
+    /* 5) CONTROL, SENSING, OPERATORS & VARIABLES (Orange / Green) */
+    BLK_IF_COND,         /* IF <COND> */
+    BLK_END,             /* END */
+    BLK_WAIT_6F,         /* WAIT 0.1S */
+    BLK_WAIT_20F,        /* WAIT 0.3S */
+    BLK_REPEAT_3,        /* REPEAT 3 */
+    BLK_SPIN_4,          /* SPIN 4X */
+    BLK_CLONE_BURST,     /* CREATE CLONE */
+    BLK_VAR_INC,         /* SCORE +1 */
+    BLK_VAR_DEC,         /* SCORE -1 */
+    BLK_VAR_ZERO,        /* SET SCORE 0 */
+    BLK_TIMER_RESET,     /* RESET TIMER */
+    BLK_STOP_ALL,        /* STOP ALL */
 
     BLK_COUNT
 };
 
 enum {
-    COND_EDGE = 0,       /* touching stage box edge */
-    COND_COLOR_CHG,      /* sprite color changed since last check */
-    COND_SIZE_BIG,       /* sprite size >= 32 */
-    COND_HIDDEN,         /* sprite is hidden */
+    COND_EDGE = 0,       /* TOUCHING EDGE */
+    COND_CURSOR,         /* TOUCHING CURSOR */
+    COND_COLOR_CHG,      /* COLOR CHANGED */
+    COND_SIZE_BIG,       /* SIZE >= 32 */
+    COND_SIZE_SMALL,     /* SIZE <= 14 */
+    COND_HIDDEN,         /* IS HIDDEN */
+    COND_SCORE_5,        /* SCORE >= 5 */
+    COND_SCORE_EVEN,     /* SCORE EVEN */
+    COND_TIMER_3,        /* TIMER >= 3S */
+    COND_STICK_MOVED,    /* STICK ACTIVE */
     COND_COUNT
 };
 
 enum {
-    ACT_MOVE_RX = 0,
-    ACT_MOVE_LX,
-    ACT_MOVE_DY,
-    ACT_MOVE_UY,
-    ACT_STEP_DIR,
+    ACT_MOVE_10 = 0,
+    ACT_MOVE_BACK,
+    ACT_DASH_24,
     ACT_TURN_CW,
+    ACT_TURN_CCW,
+    ACT_POINT_CURSOR,
+    ACT_NEXT_COSTUME,
     ACT_NEXT_COLOR,
-    ACT_GROW_SIZE,
-    ACT_SHRINK_SIZE,
+    ACT_RAND_COLOR,
+    ACT_SIZE_UP,
+    ACT_SIZE_DOWN,
+    ACT_SIZE_100,
+    ACT_TOGGLE_VIS,
     ACT_GOTO_CENTER,
-    ACT_RAND_POS,
-    ACT_BOUNCE,
+    ACT_GOTO_RAND,
+    ACT_GOTO_CURSOR,
+    ACT_STAMP,
+    ACT_FX_SHAKE,
+    ACT_VAR_INC,
+    ACT_VAR_ZERO,
+    ACT_CLONE_BURST,
+    ACT_STOP_ALL,
     ACT_COUNT
 };
 
 enum { SCR_HOME = 0, SCR_EDITOR };
-
-/* Picker overlay modes:
-   0 = none
-   1 = IF X action picker
-   2 = IF condition picker (then transitions to mode 3)
-   3 = IF condition action picker */
-enum { PICK_NONE = 0, PICK_IF_X_ACT, PICK_IF_COND, PICK_IF_ACT };
+enum { PICK_NONE = 0, PICK_BTN_ACT, PICK_IF_COND, PICK_IF_ACT };
 
 typedef struct {
     int blkId;
-    int actId;   /* used when blkId == BLK_IF_X or BLK_IF_COND */
-    int condId;  /* used when blkId == BLK_IF_COND */
+    int triggerMask;
+    int condId;
+    int actId;
 } ProgNode;
+
+typedef struct {
+    float x, y;
+    int colorIdx;
+    int size;
+    int costume;
+    int active;
+} TrailPoint;
+
+typedef struct {
+    float x, y, vx, vy;
+    int colorIdx;
+    int life;
+} CloneParticle;
 
 static GSGLOBAL *gs;
 static char padBuf[256] __attribute__((aligned(64)));
 
 static int screen = SCR_HOME;
 static int pickerMode = PICK_NONE;
+static int helpOpen = 0;
+static int pendingTriggerBlk = BLK_IF_X;
+static int pendingTriggerMask = PAD_CROSS;
 static int pendingCond = COND_EDGE;
+static int palettePage = 0;
+
 static float curX = 320.0f;
 static float curY = 224.0f;
 
-/* Analog stick state */
 static float stickX = 0.0f;
 static float stickY = 0.0f;
-static int btnXHeld = 0;
-static int btnSqHeld = 0;
-static int btnTriHeld = 0;
-static int btnCirHeld = 0;
+static u32 heldButtons = 0;
 
-/* Block palette navigation & RNG */
 static int selectedBlk = 0;
-static int rngSeed = 1337;
+static int rngSeed = 4242;
 
-/* Sprite state (in RAM only) */
+/* Sprite state */
 static float spX = 415.0f;
 static float spY = 235.0f;
 static float spVx = 2.5f;
 static float spVy = 2.0f;
-static float spDir = 0.0f; /* 0=right, 1=down, 2=left, 3=up */
+static int spDir = 0;      /* 0=right, 1=down, 2=left, 3=up */
+static int spCostume = 0;  /* 0=box, 1=diamond, 2=cross, 3=ship */
 static int spSize = 20;
 static int spVisible = 1;
 static int spColorIdx = 0;
 static int lastTrackedColor = 0;
-static int varCounter = 0;
 
-/* Full-screen stage toggle */
+/* Scratch Variables, Timer, Say Bubble, Pen & FX */
+static int varScore = 0;
+static int timerFrames = 0;
+static int sayMode = 0;    /* 0=none, 1=HELLO, 2=SCORE, 3=EVENT! */
+static int sayTimer = 0;
+static int penDown = 0;
+static int flashFrames = 0;
+static int shakeFrames = 0;
 static int fullScreenStage = 0;
 
-/* Program blocks in RAM only */
+static TrailPoint trail[MAX_TRAIL];
+static int trailHead = 0;
+static CloneParticle clones[MAX_CLONES];
+
+/* Program blocks in RAM */
 static ProgNode prog[MAX_BLOCKS];
 static int progLen = 0;
 static int running = 0;
@@ -143,7 +218,7 @@ static int pc = 0;
 static int stepTick = 0;
 static int waitFrames = 0;
 
-/* ---------- Simple Deterministic Pseudo-Random ---------- */
+/* ---------- Helpers ---------- */
 static int nextRand(int maxVal)
 {
     if (maxVal <= 0) return 0;
@@ -151,7 +226,6 @@ static int nextRand(int maxVal)
     return (rngSeed >> 8) % maxVal;
 }
 
-/* ---------- 2.5D / Box / Font Helpers ---------- */
 static int clampC(int v)
 {
     if (v < 0) return 0;
@@ -194,6 +268,10 @@ static void drawGlyphRaw(float x, float y, float s, const char *t, int r, int g,
         else if (*t == ':') bits = 002020;
         else if (*t == '/') bits = 011244;
         else if (*t == '>') bits = 042124;
+        else if (*t == '<') bits = 012421;
+        else if (*t == '=') bits = 007070;
+        else if (*t == '%') bits = 051245;
+        else if (*t == '!') bits = 022202;
         for (i = 0; i < 15; i++)
             if (bits & (1 << (14 - i)))
                 box(x + (float)(i % 3) * s, y + (float)(i / 3) * s, s + 0.35f, s + 0.35f, r, g, b);
@@ -202,11 +280,11 @@ static void drawGlyphRaw(float x, float y, float s, const char *t, int r, int g,
 
 static void text(float x, float y, float s, const char *t, int r, int g, int b)
 {
-    float scale = (s < 2.2f) ? 2.2f : s;
-    drawGlyphRaw(x - 1.0f, y, scale, t, 5, 6, 12);
-    drawGlyphRaw(x + 1.0f, y, scale, t, 5, 6, 12);
-    drawGlyphRaw(x, y - 1.0f, scale, t, 5, 6, 12);
-    drawGlyphRaw(x, y + 1.0f, scale, t, 5, 6, 12);
+    float scale = (s < 2.15f) ? 2.15f : s;
+    drawGlyphRaw(x - 1.0f, y, scale, t, 4, 6, 12);
+    drawGlyphRaw(x + 1.0f, y, scale, t, 4, 6, 12);
+    drawGlyphRaw(x, y - 1.0f, scale, t, 4, 6, 12);
+    drawGlyphRaw(x, y + 1.0f, scale, t, 4, 6, 12);
     drawGlyphRaw(x, y, scale, t, r, g, b);
 }
 
@@ -217,20 +295,44 @@ static void center(float y, float s, const char *t, int r, int g, int b)
     text(320.0f - ((float)n * 4.0f - 1.0f) * s / 2.0f, y, s, t, r, g, b);
 }
 
-/* ---------- Active Stage Bounds (Normal vs Full-Screen) ---------- */
+/* ---------- Stage & Pen Helpers ---------- */
 static void getStageRect(float *x1, float *y1, float *x2, float *y2)
 {
-    if (fullScreenStage) {
-        *x1 = 12.0f;
-        *y1 = 56.0f;
-        *x2 = 628.0f;
-        *y2 = 434.0f;
-    } else {
-        *x1 = BASE_AX1;
-        *y1 = BASE_AY1;
-        *x2 = BASE_AX2;
-        *y2 = BASE_AY2;
+    float sx = 0.0f, sy = 0.0f;
+    if (shakeFrames > 0) {
+        sx = (shakeFrames % 2 == 0) ? 4.0f : -4.0f;
+        sy = ((shakeFrames / 2) % 2 == 0) ? 3.0f : -3.0f;
     }
+    if (fullScreenStage) {
+        *x1 = 12.0f + sx;
+        *y1 = 56.0f + sy;
+        *x2 = 628.0f + sx;
+        *y2 = 434.0f + sy;
+    } else {
+        *x1 = BASE_AX1 + sx;
+        *y1 = BASE_AY1 + sy;
+        *x2 = BASE_AX2 + sx;
+        *y2 = BASE_AY2 + sy;
+    }
+}
+
+static void recordPenStamp(int forceStamp)
+{
+    if (!penDown && !forceStamp) return;
+    trail[trailHead].x = spX;
+    trail[trailHead].y = spY;
+    trail[trailHead].colorIdx = spColorIdx;
+    trail[trailHead].size = forceStamp ? spSize : 6;
+    trail[trailHead].costume = forceStamp ? spCostume : 0;
+    trail[trailHead].active = 1;
+    trailHead = (trailHead + 1) % MAX_TRAIL;
+}
+
+static void clearPenTrail(void)
+{
+    int i;
+    for (i = 0; i < MAX_TRAIL; i++) trail[i].active = 0;
+    trailHead = 0;
 }
 
 static void clampSpriteToStage(void)
@@ -245,21 +347,23 @@ static void clampSpriteToStage(void)
     if (spY > y2 - (float)spSize) spY = y2 - (float)spSize;
 }
 
-/* ---------- Scratch-like Basic API Functions ---------- */
+/* ---------- Scratch API Actions ---------- */
 static void spChangeX(float dx)
 {
     spX += dx;
-    if (dx > 0.0f) { spVx = 2.5f; spDir = 0.0f; }
-    else if (dx < 0.0f) { spVx = -2.5f; spDir = 2.0f; }
+    if (dx > 0.0f) { spVx = 2.5f; spDir = 0; }
+    else if (dx < 0.0f) { spVx = -2.5f; spDir = 2; }
     clampSpriteToStage();
+    recordPenStamp(0);
 }
 
 static void spChangeY(float dy)
 {
     spY += dy;
-    if (dy > 0.0f) { spVy = 2.0f; spDir = 1.0f; }
-    else if (dy < 0.0f) { spVy = -2.0f; spDir = 3.0f; }
+    if (dy > 0.0f) { spVy = 2.0f; spDir = 1; }
+    else if (dy < 0.0f) { spVy = -2.0f; spDir = 3; }
     clampSpriteToStage();
+    recordPenStamp(0);
 }
 
 static void spMoveByStick(float speed)
@@ -275,23 +379,30 @@ static void spMoveByStick(float speed)
     spX += mx * speed;
     spY += my * speed;
     clampSpriteToStage();
+    if (mx != 0.0f || my != 0.0f) recordPenStamp(0);
 }
 
 static void spStepDirection(float dist)
 {
-    int d = ((int)spDir) % 4;
+    int d = spDir % 4;
     if (d < 0) d += 4;
     if (d == 0) { spX += dist; spVx = 2.5f; }
     else if (d == 1) { spY += dist; spVy = 2.0f; }
     else if (d == 2) { spX -= dist; spVx = -2.5f; }
     else { spY -= dist; spVy = -2.0f; }
     clampSpriteToStage();
+    recordPenStamp(0);
 }
 
-static void spTurnCW(void)
+static void spTurnCW(void) { spDir = (spDir + 1) % 4; }
+static void spTurnCCW(void) { spDir = (spDir + 3) % 4; }
+
+static void spPointTowardsCursor(void)
 {
-    int d = (((int)spDir) + 1) % 4;
-    spDir = (float)d;
+    float dx = curX - (spX + (float)spSize * 0.5f);
+    float dy = curY - (spY + (float)spSize * 0.5f);
+    if (dx * dx >= dy * dy) spDir = (dx >= 0.0f) ? 0 : 2;
+    else spDir = (dy >= 0.0f) ? 1 : 3;
 }
 
 static void spGoCenter(void)
@@ -301,6 +412,7 @@ static void spGoCenter(void)
     spX = (x1 + x2) * 0.5f - (float)spSize * 0.5f;
     spY = (y1 + y2) * 0.5f - (float)spSize * 0.5f;
     clampSpriteToStage();
+    recordPenStamp(0);
 }
 
 static void spGoRandom(void)
@@ -315,11 +427,24 @@ static void spGoRandom(void)
     spX = x1 + (float)nextRand(spanX);
     spY = y1 + (float)nextRand(spanY);
     clampSpriteToStage();
+    recordPenStamp(0);
 }
 
-static void spNextColor(void)
+static void spGoCursor(void)
 {
-    spColorIdx = (spColorIdx + 1) % 5;
+    spX = curX - (float)spSize * 0.5f;
+    spY = curY - (float)spSize * 0.5f;
+    clampSpriteToStage();
+    recordPenStamp(0);
+}
+
+static void spNextColor(void) { spColorIdx = (spColorIdx + 1) % 6; }
+
+static void spRandColor(void)
+{
+    int n = nextRand(6);
+    if (n == spColorIdx) n = (spColorIdx + 1) % 6;
+    spColorIdx = n;
 }
 
 static void spChangeSize(int delta)
@@ -328,31 +453,65 @@ static void spChangeSize(int delta)
     clampSpriteToStage();
 }
 
-static void spToggleVisible(void)
-{
-    spVisible = !spVisible;
-}
-
-static void spSetVisible(int vis)
-{
-    spVisible = vis ? 1 : 0;
-}
-
 static void spSetSize(int sz)
 {
     spSize = sz;
     clampSpriteToStage();
 }
 
-static void spSetEdgePos(int side)
+static void spIfOnEdgeBounce(void)
 {
     float x1, y1, x2, y2;
     getStageRect(&x1, &y1, &x2, &y2);
-    if (side == 0) spX = x1 + 4.0f;
-    else if (side == 1) spX = x2 - (float)spSize - 4.0f;
-    else if (side == 2) spY = y1 + 4.0f;
-    else if (side == 3) spY = y2 - (float)spSize - 4.0f;
-    clampSpriteToStage();
+    if (spX <= x1) {
+        spX = x1;
+        if (spDir == 2) spDir = 0;
+        if (spVx < 0.0f) spVx = -spVx;
+    } else if (spX >= x2 - (float)spSize) {
+        spX = x2 - (float)spSize;
+        if (spDir == 0) spDir = 2;
+        if (spVx > 0.0f) spVx = -spVx;
+    }
+    if (spY <= y1) {
+        spY = y1;
+        if (spDir == 3) spDir = 1;
+        if (spVy < 0.0f) spVy = -spVy;
+    } else if (spY >= y2 - (float)spSize) {
+        spY = y2 - (float)spSize;
+        if (spDir == 1) spDir = 3;
+        if (spVy > 0.0f) spVy = -spVy;
+    }
+}
+
+static void spawnCloneBurst(void)
+{
+    int i;
+    float dirs[4][2] = {{3.0f, 0.0f}, {-3.0f, 0.0f}, {0.0f, 3.0f}, {0.0f, -3.0f}};
+    for (i = 0; i < 4; i++) {
+        int slot = nextRand(MAX_CLONES);
+        clones[slot].x = spX + (float)spSize * 0.25f;
+        clones[slot].y = spY + (float)spSize * 0.25f;
+        clones[slot].vx = dirs[i][0];
+        clones[slot].vy = dirs[i][1];
+        clones[slot].colorIdx = (spColorIdx + i) % 6;
+        clones[slot].life = 28;
+    }
+}
+
+static void updateClones(void)
+{
+    float x1, y1, x2, y2;
+    int i;
+    getStageRect(&x1, &y1, &x2, &y2);
+    for (i = 0; i < MAX_CLONES; i++) {
+        if (clones[i].life > 0) {
+            clones[i].x += clones[i].vx;
+            clones[i].y += clones[i].vy;
+            clones[i].life--;
+            if (clones[i].x < x1 || clones[i].x > x2 - 8.0f) clones[i].vx = -clones[i].vx;
+            if (clones[i].y < y1 || clones[i].y > y2 - 8.0f) clones[i].vy = -clones[i].vy;
+        }
+    }
 }
 
 static int spTouchingStageEdge(void)
@@ -364,134 +523,289 @@ static int spTouchingStageEdge(void)
     return 0;
 }
 
-static void spIfOnEdgeBounce(void)
+static int spTouchingCursor(void)
 {
-    float x1, y1, x2, y2;
-    getStageRect(&x1, &y1, &x2, &y2);
-    if (spX <= x1) {
-        spX = x1;
-        if (spVx < 0.0f) spVx = -spVx;
-    } else if (spX >= x2 - (float)spSize) {
-        spX = x2 - (float)spSize;
-        if (spVx > 0.0f) spVx = -spVx;
-    }
-    if (spY <= y1) {
-        spY = y1;
-        if (spVy < 0.0f) spVy = -spVy;
-    } else if (spY >= y2 - (float)spSize) {
-        spY = y2 - (float)spSize;
-        if (spVy > 0.0f) spVy = -spVy;
+    return (curX + 10.0f >= spX && curX <= spX + (float)spSize &&
+            curY + 10.0f >= spY && curY <= spY + (float)spSize) ? 1 : 0;
+}
+
+static int isButtonTriggerBlk(int blkId, int *outMask)
+{
+    switch (blkId) {
+        case BLK_IF_X:     *outMask = PAD_CROSS;    return 1;
+        case BLK_IF_SQ:    *outMask = PAD_SQUARE;   return 1;
+        case BLK_IF_TRI:   *outMask = PAD_TRIANGLE; return 1;
+        case BLK_IF_CIR:   *outMask = PAD_CIRCLE;   return 1;
+        case BLK_IF_L1:    *outMask = PAD_L1;       return 1;
+        case BLK_IF_R1:    *outMask = PAD_R1;       return 1;
+        case BLK_IF_L2:    *outMask = PAD_L2;       return 1;
+        case BLK_IF_R2:    *outMask = PAD_R2;       return 1;
+        case BLK_IF_UP:    *outMask = PAD_UP;       return 1;
+        case BLK_IF_DOWN:  *outMask = PAD_DOWN;     return 1;
+        case BLK_IF_LEFT:  *outMask = PAD_LEFT;     return 1;
+        case BLK_IF_RIGHT: *outMask = PAD_RIGHT;    return 1;
+        default:           *outMask = 0;            return 0;
     }
 }
 
 static int evalCondition(int condId)
 {
-    if (condId == COND_EDGE) {
-        return spTouchingStageEdge();
-    } else if (condId == COND_COLOR_CHG) {
-        if (spColorIdx != lastTrackedColor) {
-            lastTrackedColor = spColorIdx;
-            return 1;
-        }
-        return 0;
-    } else if (condId == COND_SIZE_BIG) {
-        return (spSize >= 32) ? 1 : 0;
-    } else if (condId == COND_HIDDEN) {
-        return (!spVisible) ? 1 : 0;
+    switch (condId) {
+        case COND_EDGE:        return spTouchingStageEdge();
+        case COND_CURSOR:      return spTouchingCursor();
+        case COND_COLOR_CHG:
+            if (spColorIdx != lastTrackedColor) {
+                lastTrackedColor = spColorIdx;
+                return 1;
+            }
+            return 0;
+        case COND_SIZE_BIG:    return (spSize >= 32) ? 1 : 0;
+        case COND_SIZE_SMALL:  return (spSize <= 14) ? 1 : 0;
+        case COND_HIDDEN:      return (!spVisible) ? 1 : 0;
+        case COND_SCORE_5:     return (varScore >= 5) ? 1 : 0;
+        case COND_SCORE_EVEN:  return ((varScore % 2) == 0) ? 1 : 0;
+        case COND_TIMER_3:     return (timerFrames >= 180) ? 1 : 0;
+        case COND_STICK_MOVED: return (stickX != 0.0f || stickY != 0.0f) ? 1 : 0;
+        default:               return 0;
     }
-    return 0;
 }
 
 static void execSubAction(int actId)
 {
     switch (actId) {
-        case ACT_MOVE_RX:     spChangeX(10.0f); break;
-        case ACT_MOVE_LX:     spChangeX(-10.0f); break;
-        case ACT_MOVE_DY:     spChangeY(10.0f); break;
-        case ACT_MOVE_UY:     spChangeY(-10.0f); break;
-        case ACT_STEP_DIR:    spStepDirection(12.0f); break;
-        case ACT_TURN_CW:     spTurnCW(); break;
-        case ACT_NEXT_COLOR:  spNextColor(); break;
-        case ACT_GROW_SIZE:   spChangeSize(4); break;
-        case ACT_SHRINK_SIZE: spChangeSize(-4); break;
-        case ACT_GOTO_CENTER: spGoCenter(); break;
-        case ACT_RAND_POS:    spGoRandom(); break;
-        case ACT_BOUNCE:      spIfOnEdgeBounce(); break;
+        case ACT_MOVE_10:      spStepDirection(10.0f); break;
+        case ACT_MOVE_BACK:    spStepDirection(-10.0f); break;
+        case ACT_DASH_24:      spStepDirection(24.0f); break;
+        case ACT_TURN_CW:      spTurnCW(); break;
+        case ACT_TURN_CCW:     spTurnCCW(); break;
+        case ACT_POINT_CURSOR: spPointTowardsCursor(); break;
+        case ACT_NEXT_COSTUME: spCostume = (spCostume + 1) % 4; break;
+        case ACT_NEXT_COLOR:   spNextColor(); break;
+        case ACT_RAND_COLOR:   spRandColor(); break;
+        case ACT_SIZE_UP:      spChangeSize(4); break;
+        case ACT_SIZE_DOWN:    spChangeSize(-4); break;
+        case ACT_SIZE_100:     spSetSize(20); break;
+        case ACT_TOGGLE_VIS:   spVisible = !spVisible; break;
+        case ACT_GOTO_CENTER:  spGoCenter(); break;
+        case ACT_GOTO_RAND:    spGoRandom(); break;
+        case ACT_GOTO_CURSOR:  spGoCursor(); break;
+        case ACT_STAMP:        recordPenStamp(1); break;
+        case ACT_FX_SHAKE:     shakeFrames = 10; break;
+        case ACT_VAR_INC:      varScore++; break;
+        case ACT_VAR_ZERO:     varScore = 0; break;
+        case ACT_CLONE_BURST:  spawnCloneBurst(); break;
+        case ACT_STOP_ALL:     running = 0; break;
         default: break;
     }
 }
 
-/* ---------- Labels & Colors ---------- */
+/* ---------- Labels, Help Text & Scratch Palette Colors ---------- */
 static const char *condLabel(int condId)
 {
     switch (condId) {
-        case COND_EDGE:      return "EDGE TOUCH";
-        case COND_COLOR_CHG: return "COLOR CHANGED";
-        case COND_SIZE_BIG:  return "SIZE 32+";
-        case COND_HIDDEN:    return "IS HIDDEN";
-        default:             return "COND";
+        case COND_EDGE:        return "TOUCHING EDGE";
+        case COND_CURSOR:      return "TOUCHING CUR";
+        case COND_COLOR_CHG:   return "COLOR CHANGED";
+        case COND_SIZE_BIG:    return "SIZE >= 32";
+        case COND_SIZE_SMALL:  return "SIZE <= 14";
+        case COND_HIDDEN:      return "IS HIDDEN";
+        case COND_SCORE_5:     return "SCORE >= 5";
+        case COND_SCORE_EVEN:  return "SCORE EVEN";
+        case COND_TIMER_3:     return "TIMER >= 3S";
+        case COND_STICK_MOVED: return "STICK ACTIVE";
+        default:               return "COND";
     }
 }
 
 static const char *actLabel(int actId)
 {
     switch (actId) {
-        case ACT_MOVE_RX:     return "X + 10";
-        case ACT_MOVE_LX:     return "X - 10";
-        case ACT_MOVE_DY:     return "Y + 10";
-        case ACT_MOVE_UY:     return "Y - 10";
-        case ACT_STEP_DIR:    return "STEP DIR";
-        case ACT_TURN_CW:     return "TURN CW";
-        case ACT_NEXT_COLOR:  return "NEXT COLOR";
-        case ACT_GROW_SIZE:   return "SIZE + 4";
-        case ACT_SHRINK_SIZE: return "SIZE - 4";
-        case ACT_GOTO_CENTER: return "GO CENTER";
-        case ACT_RAND_POS:    return "RANDOM POS";
-        case ACT_BOUNCE:      return "BOUNCE EDGE";
-        default:              return "ACTION";
+        case ACT_MOVE_10:      return "MOVE 10";
+        case ACT_MOVE_BACK:    return "MOVE -10";
+        case ACT_DASH_24:      return "DASH 24";
+        case ACT_TURN_CW:      return "TURN R 90";
+        case ACT_TURN_CCW:     return "TURN L 90";
+        case ACT_POINT_CURSOR: return "POINT CUR";
+        case ACT_NEXT_COSTUME: return "NEXT COST";
+        case ACT_NEXT_COLOR:   return "CHG COLOR";
+        case ACT_RAND_COLOR:   return "RAND COLOR";
+        case ACT_SIZE_UP:      return "SIZE +4";
+        case ACT_SIZE_DOWN:    return "SIZE -4";
+        case ACT_SIZE_100:     return "SIZE 100%";
+        case ACT_TOGGLE_VIS:   return "SHOW/HIDE";
+        case ACT_GOTO_CENTER:  return "GO CENTER";
+        case ACT_GOTO_RAND:    return "GO RANDOM";
+        case ACT_GOTO_CURSOR:  return "GO CURSOR";
+        case ACT_STAMP:        return "STAMP";
+        case ACT_FX_SHAKE:     return "FX SHAKE";
+        case ACT_VAR_INC:      return "SCORE +1";
+        case ACT_VAR_ZERO:     return "SET SCORE 0";
+        case ACT_CLONE_BURST:  return "CREATE CLONE";
+        case ACT_STOP_ALL:     return "STOP ALL";
+        default:               return "ACTION";
     }
 }
 
 static const char *blkLabel(int id)
 {
     switch (id) {
-        case BLK_MOVE_RX:     return "X + 10";
-        case BLK_MOVE_LX:     return "X - 10";
-        case BLK_MOVE_DY:     return "Y + 10";
-        case BLK_MOVE_UY:     return "Y - 10";
-        case BLK_STICK_STEP:  return "STICK MOVE";
-        case BLK_BOUNCE:      return "BOUNCE EDGE";
-        case BLK_GOTO_CENTER: return "GO CENTER";
-        case BLK_RAND_POS:    return "RANDOM POS";
-        case BLK_STEP_DIR:    return "STEP DIR";
-        case BLK_TURN_CW:     return "TURN CW";
-        case BLK_NEXT_COLOR:  return "NEXT COLOR";
-        case BLK_GROW_SIZE:   return "SIZE + 4";
-        case BLK_SHRINK_SIZE: return "SIZE - 4";
-        case BLK_TOGGLE_VIS:  return "SHOW/HIDE";
-        case BLK_IF_X:        return "IF X";
-        case BLK_IF_COND:     return "IF";
-        case BLK_END:         return "END";
-        case BLK_WAIT_SHORT:  return "WAIT 6F";
-        case BLK_WAIT_LONG:   return "WAIT 18F";
-        case BLK_REPEAT_BOOST:return "REPEAT 3X";
-        case BLK_REPEAT_SPIN: return "SPIN 4X";
-        case BLK_SET_X_LEFT:  return "GO LEFT";
-        case BLK_SET_X_RIGHT: return "GO RIGHT";
-        case BLK_SET_Y_TOP:   return "GO TOP";
-        case BLK_SET_Y_BOT:   return "GO BOTTOM";
-        case BLK_SIZE_RESET:  return "SIZE 20";
-        case BLK_SHOW_SPRITE: return "SHOW";
-        case BLK_HIDE_SPRITE: return "HIDE";
-        case BLK_COUNT_STEP:  return "CNT + 1 STEP";
-        default:              return "BLOCK";
+        case BLK_MOVE_10:      return "MOVE 10";
+        case BLK_MOVE_BACK:    return "MOVE -10";
+        case BLK_DASH_24:      return "DASH 24";
+        case BLK_TURN_CW:      return "TURN R 90";
+        case BLK_TURN_CCW:     return "TURN L 90";
+        case BLK_POINT_R:      return "POINT 0";
+        case BLK_POINT_U:      return "POINT UP";
+        case BLK_POINT_CURSOR: return "POINT CUR";
+        case BLK_GOTO_CENTER:  return "GO CENTER";
+        case BLK_GOTO_RAND:    return "GO RANDOM";
+        case BLK_GOTO_CURSOR:  return "GO CURSOR";
+        case BLK_CHANGE_X:     return "CHG X +10";
+        case BLK_CHANGE_Y:     return "CHG Y +10";
+        case BLK_SET_X0:       return "SET X 0";
+        case BLK_SET_Y0:       return "SET Y 0";
+        case BLK_BOUNCE_EDGE:  return "EDGE BOUNCE";
+
+        case BLK_SAY_HELLO:    return "SAY HELLO";
+        case BLK_SAY_SCORE:    return "SAY SCORE";
+        case BLK_SAY_CLEAR:    return "CLEAR SAY";
+        case BLK_NEXT_COSTUME: return "NEXT COST";
+        case BLK_NEXT_COLOR:   return "CHG COLOR";
+        case BLK_RAND_COLOR:   return "RAND COLOR";
+        case BLK_SIZE_UP:      return "SIZE +4";
+        case BLK_SIZE_DOWN:    return "SIZE -4";
+        case BLK_SIZE_100:     return "SIZE 100%";
+        case BLK_SHOW:         return "SHOW";
+        case BLK_HIDE:         return "HIDE";
+        case BLK_TOGGLE_VIS:   return "SHOW/HIDE";
+
+        case BLK_PEN_DOWN:     return "PEN DOWN";
+        case BLK_PEN_UP:       return "PEN UP";
+        case BLK_PEN_CLEAR:    return "ERASE ALL";
+        case BLK_STAMP:        return "STAMP";
+        case BLK_FX_FLASH:     return "FX FLASH";
+        case BLK_FX_SHAKE:     return "FX SHAKE";
+
+        case BLK_IF_X:         return "WHEN X";
+        case BLK_IF_SQ:        return "WHEN SQ";
+        case BLK_IF_TRI:       return "WHEN TRI";
+        case BLK_IF_CIR:       return "WHEN CIR";
+        case BLK_IF_L1:        return "WHEN L1";
+        case BLK_IF_R1:        return "WHEN R1";
+        case BLK_IF_L2:        return "WHEN L2";
+        case BLK_IF_R2:        return "WHEN R2";
+        case BLK_IF_UP:        return "WHEN UP";
+        case BLK_IF_DOWN:      return "WHEN DOWN";
+        case BLK_IF_LEFT:      return "WHEN LEFT";
+        case BLK_IF_RIGHT:     return "WHEN RIGHT";
+        case BLK_STICK_CTRL:   return "STICK MOVE";
+        case BLK_BROADCAST:    return "BROADCAST";
+
+        case BLK_IF_COND:      return "IF <COND>";
+        case BLK_END:          return "END";
+        case BLK_WAIT_6F:      return "WAIT 0.1S";
+        case BLK_WAIT_20F:     return "WAIT 0.3S";
+        case BLK_REPEAT_3:     return "REPEAT 3";
+        case BLK_SPIN_4:       return "SPIN 4X";
+        case BLK_CLONE_BURST:  return "CREATE CLONE";
+        case BLK_VAR_INC:      return "SCORE +1";
+        case BLK_VAR_DEC:      return "SCORE -1";
+        case BLK_VAR_ZERO:     return "SET SCORE 0";
+        case BLK_TIMER_RESET:  return "RESET TIMER";
+        case BLK_STOP_ALL:     return "STOP ALL";
+        default:               return "BLOCK";
     }
+}
+
+static const char *blkHelpLine1(int id)
+{
+    switch (id) {
+        case BLK_MOVE_10:      return "STEPS 10 PX IN FACING DIR";
+        case BLK_MOVE_BACK:    return "STEPS 10 PX BACKWARD";
+        case BLK_DASH_24:      return "FAST 24 PX JUMP FORWARD";
+        case BLK_TURN_CW:      return "ROTATES DIR CLOCKWISE";
+        case BLK_TURN_CCW:     return "ROTATES DIR COUNTER CW";
+        case BLK_POINT_R:      return "FACES RIGHT DIRECTION";
+        case BLK_POINT_U:      return "FACES UP DIRECTION";
+        case BLK_POINT_CURSOR: return "FACES CURSOR POSITION";
+        case BLK_GOTO_CENTER:  return "MOVES TO STAGE CENTER";
+        case BLK_GOTO_RAND:    return "JUMPS TO RANDOM STAGE SPOT";
+        case BLK_GOTO_CURSOR:  return "JUMPS TO CURSOR SPOT";
+        case BLK_CHANGE_X:     return "ADDS +10 TO HORIZONTAL X";
+        case BLK_CHANGE_Y:     return "ADDS +10 TO VERTICAL Y";
+        case BLK_SET_X0:       return "RESETS SPRITE TO CENTER";
+        case BLK_SET_Y0:       return "RESETS SPRITE TO CENTER";
+        case BLK_BOUNCE_EDGE:  return "TURNS BACK AT STAGE WALL";
+
+        case BLK_SAY_HELLO:    return "SHOWS HELLO BUBBLE";
+        case BLK_SAY_SCORE:    return "SHOWS CURRENT SCORE BUBBLE";
+        case BLK_SAY_CLEAR:    return "HIDES SPEECH BUBBLE";
+        case BLK_NEXT_COSTUME: return "SWITCHES SPRITE SHAPE";
+        case BLK_NEXT_COLOR:   return "CYCLES NEXT SPRITE COLOR";
+        case BLK_RAND_COLOR:   return "PICKS RANDOM SPRITE COLOR";
+        case BLK_SIZE_UP:      return "MAKES SPRITE BIGGER +4";
+        case BLK_SIZE_DOWN:    return "MAKES SPRITE SMALLER -4";
+        case BLK_SIZE_100:     return "RESETS SIZE TO 20";
+        case BLK_SHOW:         return "MAKES SPRITE VISIBLE";
+        case BLK_HIDE:         return "MAKES SPRITE INVISIBLE";
+        case BLK_TOGGLE_VIS:   return "FLIPS SHOW OR HIDE";
+
+        case BLK_PEN_DOWN:     return "DRAWS TRAIL WHEN MOVING";
+        case BLK_PEN_UP:       return "STOPS DRAWING TRAIL";
+        case BLK_PEN_CLEAR:    return "ERASES ALL PEN STAMPS";
+        case BLK_STAMP:        return "PRINTS COPY ON STAGE";
+        case BLK_FX_FLASH:     return "BRIEF STAGE LIGHT FLASH";
+        case BLK_FX_SHAKE:     return "SHAKES STAGE BOX BRIEFLY";
+
+        case BLK_IF_X:         return "RUNS ACTION IF X HELD";
+        case BLK_IF_SQ:        return "RUNS ACTION IF SQUARE HELD";
+        case BLK_IF_TRI:       return "RUNS ACTION IF TRI HELD";
+        case BLK_IF_CIR:       return "RUNS ACTION IF CIRCLE HELD";
+        case BLK_IF_L1:        return "RUNS ACTION IF L1 HELD";
+        case BLK_IF_R1:        return "RUNS ACTION IF R1 HELD";
+        case BLK_IF_L2:        return "RUNS ACTION IF L2 HELD";
+        case BLK_IF_R2:        return "RUNS ACTION IF R2 HELD";
+        case BLK_IF_UP:        return "RUNS ACTION IF DPAD UP HELD";
+        case BLK_IF_DOWN:      return "RUNS ACTION IF DPAD DN HELD";
+        case BLK_IF_LEFT:      return "RUNS ACTION IF DPAD LT HELD";
+        case BLK_IF_RIGHT:     return "RUNS ACTION IF DPAD RT HELD";
+        case BLK_STICK_CTRL:   return "MOVES WITH ANALOG STICK";
+        case BLK_BROADCAST:    return "SENDS EVENT + CHANGES COLOR";
+
+        case BLK_IF_COND:      return "CHECKS COND THEN RUNS ACT";
+        case BLK_END:          return "END MARKER FOR BLOCK GROUP";
+        case BLK_WAIT_6F:      return "PAUSES SCRIPT 6 FRAMES";
+        case BLK_WAIT_20F:     return "PAUSES SCRIPT 20 FRAMES";
+        case BLK_REPEAT_3:     return "REPEATS 3 STEP BURSTS";
+        case BLK_SPIN_4:       return "TURNS AND STEPS 4 TIMES";
+        case BLK_CLONE_BURST:  return "SPAWNS MINI CLONE PARTICLES";
+        case BLK_VAR_INC:      return "ADDS 1 TO SCORE VARIABLE";
+        case BLK_VAR_DEC:      return "SUBTRACTS 1 FROM SCORE";
+        case BLK_VAR_ZERO:     return "RESETS SCORE TO ZERO";
+        case BLK_TIMER_RESET:  return "RESETS STAGE TIMER TO 0";
+        case BLK_STOP_ALL:     return "STOPS RUNNING SCRIPT";
+        default:               return "PROGRAM BLOCK";
+    }
+}
+
+static const char *blkHelpLine2(int id)
+{
+    if (id >= BLK_IF_X && id <= BLK_IF_RIGHT)
+        return "TIP: PRESS X TO PICK ACTION";
+    if (id == BLK_IF_COND)
+        return "TIP: PICK CONDITION THEN ACTION";
+    if (id == BLK_PEN_DOWN || id == BLK_STAMP)
+        return "TIP: USE ERASE ALL TO CLEAN";
+    if (id == BLK_VAR_INC || id == BLK_VAR_DEC || id == BLK_VAR_ZERO)
+        return "TIP: WATCH SCR IN TOP BAR";
+    return "TIP: X ADDS  TRI UNDOS LAST";
 }
 
 static void nodeDisplayText(const ProgNode *n, char *buf, int cap)
 {
-    if (n->blkId == BLK_IF_X) {
-        snprintf(buf, cap, "IF X > %s", actLabel(n->actId));
+    int dummyMask = 0;
+    if (isButtonTriggerBlk(n->blkId, &dummyMask)) {
+        snprintf(buf, cap, "%s > %s", blkLabel(n->blkId), actLabel(n->actId));
     } else if (n->blkId == BLK_IF_COND) {
         snprintf(buf, cap, "IF %s > %s", condLabel(n->condId), actLabel(n->actId));
     } else {
@@ -501,40 +815,55 @@ static void nodeDisplayText(const ProgNode *n, char *buf, int cap)
 
 static void blkColor(int id, int *r, int *g, int *b)
 {
-    if (id <= BLK_TURN_CW || (id >= BLK_SET_X_LEFT && id <= BLK_SET_Y_BOT)) {
-        /* Blue: Motion */
+    if (id <= BLK_BOUNCE_EDGE) {
         *r = 55; *g = 145; *b = 250;
-    } else if (id <= BLK_TOGGLE_VIS || id == BLK_SIZE_RESET || id == BLK_SHOW_SPRITE || id == BLK_HIDE_SPRITE) {
-        /* Purple: Looks */
-        *r = 165; *g = 90; *b = 245;
+    } else if (id <= BLK_TOGGLE_VIS) {
+        *r = 155; *g = 85; *b = 245;
+    } else if (id <= BLK_FX_SHAKE) {
+        *r = 35; *g = 185; *b = 145;
+    } else if (id <= BLK_BROADCAST) {
+        *r = 235; *g = 185; *b = 35;
+    } else if (id <= BLK_CLONE_BURST) {
+        *r = 235; *g = 145; *b = 35;
     } else {
-        /* Yellow / Gold: IF X, IF, END, Control */
-        *r = 230; *g = 185; *b = 35;
+        *r = 225; *g = 105; *b = 35;
     }
 }
 
 static void spriteColor(int idx, int *r, int *g, int *b)
 {
-    switch (idx % 5) {
+    switch (idx % 6) {
         case 0:  *r = 80;  *g = 225; *b = 255; break;
         case 1:  *r = 255; *g = 110; *b = 140; break;
         case 2:  *r = 120; *g = 240; *b = 140; break;
         case 3:  *r = 255; *g = 210; *b = 80;  break;
-        default: *r = 210; *g = 140; *b = 255; break;
+        case 4:  *r = 210; *g = 140; *b = 255; break;
+        default: *r = 255; *g = 145; *b = 70;  break;
     }
 }
 
 /* ---------- Project & VM Execution ---------- */
 static void resetNewProject(void)
 {
+    int i;
     spSize = 20;
     spVisible = 1;
+    spCostume = 0;
     spColorIdx = 0;
     lastTrackedColor = 0;
-    spDir = 0.0f;
-    varCounter = 0;
+    spDir = 0;
+    varScore = 0;
+    timerFrames = 0;
+    sayMode = 0;
+    sayTimer = 0;
+    penDown = 0;
+    flashFrames = 0;
+    shakeFrames = 0;
+    helpOpen = 0;
     spVx = 2.5f;
     spVy = 2.0f;
+    clearPenTrail();
+    for (i = 0; i < MAX_CLONES; i++) clones[i].life = 0;
     spGoCenter();
     progLen = 0;
     running = 0;
@@ -542,6 +871,7 @@ static void resetNewProject(void)
     stepTick = 0;
     waitFrames = 0;
     pickerMode = PICK_NONE;
+    palettePage = 0;
 }
 
 static void pushNode(ProgNode node)
@@ -555,7 +885,8 @@ static void addSimpleBlock(int blkId)
 {
     ProgNode n;
     n.blkId = blkId;
-    n.actId = ACT_STEP_DIR;
+    n.triggerMask = 0;
+    n.actId = ACT_MOVE_10;
     n.condId = COND_EDGE;
     pushNode(n);
 }
@@ -575,91 +906,109 @@ static void undoLastBlock(void)
 static void execNode(const ProgNode *n)
 {
     int id = n->blkId;
-    if (id == BLK_MOVE_RX) {
-        spChangeX(10.0f);
-    } else if (id == BLK_MOVE_LX) {
-        spChangeX(-10.0f);
-    } else if (id == BLK_MOVE_DY) {
-        spChangeY(10.0f);
-    } else if (id == BLK_MOVE_UY) {
-        spChangeY(-10.0f);
-    } else if (id == BLK_STICK_STEP) {
-        spMoveByStick(3.2f);
-    } else if (id == BLK_BOUNCE) {
-        spIfOnEdgeBounce();
-    } else if (id == BLK_GOTO_CENTER) {
-        spGoCenter();
-    } else if (id == BLK_RAND_POS) {
-        spGoRandom();
-    } else if (id == BLK_STEP_DIR) {
-        spStepDirection(12.0f);
-    } else if (id == BLK_TURN_CW) {
-        spTurnCW();
-    } else if (id == BLK_NEXT_COLOR) {
-        spNextColor();
-    } else if (id == BLK_GROW_SIZE) {
-        spChangeSize(4);
-    } else if (id == BLK_SHRINK_SIZE) {
-        spChangeSize(-4);
-    } else if (id == BLK_TOGGLE_VIS) {
-        spToggleVisible();
-    } else if (id == BLK_IF_X) {
-        if (btnXHeld) {
+    int trigMask = 0;
+    if (isButtonTriggerBlk(id, &trigMask)) {
+        if ((heldButtons & (u32)trigMask) != 0) {
             execSubAction(n->actId);
             spIfOnEdgeBounce();
         }
-    } else if (id == BLK_IF_COND) {
-        if (evalCondition(n->condId)) {
-            execSubAction(n->actId);
-            spIfOnEdgeBounce();
+        return;
+    }
+
+    switch (id) {
+        case BLK_MOVE_10:      spStepDirection(10.0f); break;
+        case BLK_MOVE_BACK:    spStepDirection(-10.0f); break;
+        case BLK_DASH_24:      spStepDirection(24.0f); break;
+        case BLK_TURN_CW:      spTurnCW(); break;
+        case BLK_TURN_CCW:     spTurnCCW(); break;
+        case BLK_POINT_R:      spDir = 0; break;
+        case BLK_POINT_U:      spDir = 3; break;
+        case BLK_POINT_CURSOR: spPointTowardsCursor(); break;
+        case BLK_GOTO_CENTER:  spGoCenter(); break;
+        case BLK_GOTO_RAND:    spGoRandom(); break;
+        case BLK_GOTO_CURSOR:  spGoCursor(); break;
+        case BLK_CHANGE_X:     spChangeX(10.0f); break;
+        case BLK_CHANGE_Y:     spChangeY(10.0f); break;
+        case BLK_SET_X0:       spGoCenter(); break;
+        case BLK_SET_Y0:       spGoCenter(); break;
+        case BLK_BOUNCE_EDGE:  spIfOnEdgeBounce(); break;
+
+        case BLK_SAY_HELLO:    sayMode = 1; sayTimer = 60; break;
+        case BLK_SAY_SCORE:    sayMode = 2; sayTimer = 60; break;
+        case BLK_SAY_CLEAR:    sayMode = 0; sayTimer = 0; break;
+        case BLK_NEXT_COSTUME: spCostume = (spCostume + 1) % 4; break;
+        case BLK_NEXT_COLOR:   spNextColor(); break;
+        case BLK_RAND_COLOR:   spRandColor(); break;
+        case BLK_SIZE_UP:      spChangeSize(4); break;
+        case BLK_SIZE_DOWN:    spChangeSize(-4); break;
+        case BLK_SIZE_100:     spSetSize(20); break;
+        case BLK_SHOW:         spVisible = 1; break;
+        case BLK_HIDE:         spVisible = 0; break;
+        case BLK_TOGGLE_VIS:   spVisible = !spVisible; break;
+
+        case BLK_PEN_DOWN:     penDown = 1; recordPenStamp(0); break;
+        case BLK_PEN_UP:       penDown = 0; break;
+        case BLK_PEN_CLEAR:    clearPenTrail(); break;
+        case BLK_STAMP:        recordPenStamp(1); break;
+        case BLK_FX_FLASH:     flashFrames = 6; break;
+        case BLK_FX_SHAKE:     shakeFrames = 10; break;
+
+        case BLK_STICK_CTRL:   spMoveByStick(3.4f); break;
+        case BLK_BROADCAST:    sayMode = 3; sayTimer = 45; spNextColor(); break;
+
+        case BLK_IF_COND:
+            if (evalCondition(n->condId)) {
+                execSubAction(n->actId);
+                spIfOnEdgeBounce();
+            }
+            break;
+        case BLK_END:
+            lastTrackedColor = spColorIdx;
+            break;
+        case BLK_WAIT_6F:      waitFrames = 6; break;
+        case BLK_WAIT_20F:     waitFrames = 20; break;
+        case BLK_REPEAT_3: {
+            int r;
+            for (r = 0; r < 3; r++) {
+                spStepDirection(6.0f);
+                spIfOnEdgeBounce();
+            }
+            break;
         }
-    } else if (id == BLK_END) {
-        /* Clean end marker for current block sequence; loops cleanly on next step */
-        lastTrackedColor = spColorIdx;
-    } else if (id == BLK_WAIT_SHORT) {
-        waitFrames = 6;
-    } else if (id == BLK_WAIT_LONG) {
-        waitFrames = 18;
-    } else if (id == BLK_REPEAT_BOOST) {
-        int r;
-        for (r = 0; r < 3; r++) {
-            spStepDirection(6.0f);
-            spIfOnEdgeBounce();
+        case BLK_SPIN_4: {
+            int r;
+            for (r = 0; r < 4; r++) {
+                spTurnCW();
+                spStepDirection(6.0f);
+                spIfOnEdgeBounce();
+            }
+            break;
         }
-    } else if (id == BLK_REPEAT_SPIN) {
-        int r;
-        for (r = 0; r < 4; r++) {
-            spTurnCW();
-            spStepDirection(6.0f);
-            spIfOnEdgeBounce();
-        }
-    } else if (id == BLK_SET_X_LEFT) {
-        spSetEdgePos(0);
-    } else if (id == BLK_SET_X_RIGHT) {
-        spSetEdgePos(1);
-    } else if (id == BLK_SET_Y_TOP) {
-        spSetEdgePos(2);
-    } else if (id == BLK_SET_Y_BOT) {
-        spSetEdgePos(3);
-    } else if (id == BLK_SIZE_RESET) {
-        spSetSize(20);
-    } else if (id == BLK_SHOW_SPRITE) {
-        spSetVisible(1);
-    } else if (id == BLK_HIDE_SPRITE) {
-        spSetVisible(0);
-    } else if (id == BLK_COUNT_STEP) {
-        varCounter++;
-        spStepDirection((varCounter % 2 == 0) ? 12.0f : 6.0f);
-        spIfOnEdgeBounce();
+        case BLK_CLONE_BURST:  spawnCloneBurst(); break;
+        case BLK_VAR_INC:      varScore++; break;
+        case BLK_VAR_DEC:      varScore--; break;
+        case BLK_VAR_ZERO:     varScore = 0; break;
+        case BLK_TIMER_RESET:  timerFrames = 0; break;
+        case BLK_STOP_ALL:     running = 0; break;
+        default: break;
     }
 }
 
 static void stepVM(void)
 {
+    if (flashFrames > 0) flashFrames--;
+    if (shakeFrames > 0) shakeFrames--;
+    if (sayTimer > 0) {
+        sayTimer--;
+        if (sayTimer == 0) sayMode = 0;
+    }
+    updateClones();
+
     if (!running || progLen <= 0) {
         running = 0;
         return;
     }
+    timerFrames++;
     if (waitFrames > 0) {
         waitFrames--;
         return;
@@ -674,7 +1023,7 @@ static void stepVM(void)
     }
 }
 
-/* ---------- UI Hit Testing & Click Handling ---------- */
+/* ---------- UI & Navigation ---------- */
 static int hitRect(float x, float y, float w, float h)
 {
     return (curX >= x && curX <= x + w && curY >= y && curY <= y + h);
@@ -683,6 +1032,7 @@ static int hitRect(float x, float y, float w, float h)
 static void toggleFullScreenStage(void)
 {
     fullScreenStage = !fullScreenStage;
+    if (fullScreenStage) helpOpen = 0;
     clampSpriteToStage();
 }
 
@@ -695,10 +1045,48 @@ static void toggleRunState(void)
     }
 }
 
+static int totalPages(void)
+{
+    return (BLK_COUNT + PAGE_SIZE - 1) / PAGE_SIZE;
+}
+
+static void syncPageWithSelected(void)
+{
+    int tp = totalPages();
+    palettePage = selectedBlk / PAGE_SIZE;
+    if (palettePage >= tp) palettePage = tp - 1;
+}
+
+static void cyclePalettePage(int dir)
+{
+    int tp = totalPages();
+    palettePage = (palettePage + dir + tp) % tp;
+    selectedBlk = palettePage * PAGE_SIZE;
+    if (selectedBlk >= BLK_COUNT) selectedBlk = 0;
+}
+
+static int getInspectedBlockId(void)
+{
+    int startIdx = palettePage * PAGE_SIZE;
+    int endIdx = startIdx + PAGE_SIZE;
+    int i;
+    if (endIdx > BLK_COUNT) endIdx = BLK_COUNT;
+    for (i = startIdx; i < endIdx; i++) {
+        int localIdx = i - startIdx;
+        int col = (localIdx < 8) ? 0 : 1;
+        int row = (col == 0) ? localIdx : (localIdx - 8);
+        float bx = (col == 0) ? 14.0f : 118.0f;
+        float by = 68.0f + (float)row * 22.0f;
+        if (by + 16.0f < 252.0f && hitRect(bx, by, 98.0f, 16.0f)) {
+            return i;
+        }
+    }
+    return selectedBlk;
+}
+
 static void handlePickerClick(void)
 {
     int i;
-    /* Cancel button */
     if (hitRect(468.0f, 76.0f, 120.0f, 28.0f)) {
         pickerMode = PICK_NONE;
         return;
@@ -709,8 +1097,8 @@ static void handlePickerClick(void)
             int col = i % 2;
             int row = i / 2;
             float px = 42.0f + (float)col * 278.0f;
-            float py = 122.0f + (float)row * 56.0f;
-            if (hitRect(px, py, 260.0f, 42.0f)) {
+            float py = 118.0f + (float)row * 50.0f;
+            if (hitRect(px, py, 260.0f, 38.0f)) {
                 pendingCond = i;
                 pickerMode = PICK_IF_ACT;
                 return;
@@ -719,20 +1107,22 @@ static void handlePickerClick(void)
         return;
     }
 
-    if (pickerMode == PICK_IF_X_ACT || pickerMode == PICK_IF_ACT) {
+    if (pickerMode == PICK_BTN_ACT || pickerMode == PICK_IF_ACT) {
         for (i = 0; i < ACT_COUNT; i++) {
             int col = i % 2;
             int row = i / 2;
             float px = 42.0f + (float)col * 278.0f;
-            float py = 114.0f + (float)row * 44.0f;
-            if (hitRect(px, py, 260.0f, 34.0f)) {
+            float py = 110.0f + (float)row * 26.0f;
+            if (hitRect(px, py, 260.0f, 22.0f)) {
                 ProgNode n;
-                if (pickerMode == PICK_IF_X_ACT) {
-                    n.blkId = BLK_IF_X;
+                if (pickerMode == PICK_BTN_ACT) {
+                    n.blkId = pendingTriggerBlk;
+                    n.triggerMask = pendingTriggerMask;
                     n.condId = COND_EDGE;
                     n.actId = i;
                 } else {
                     n.blkId = BLK_IF_COND;
+                    n.triggerMask = 0;
                     n.condId = pendingCond;
                     n.actId = i;
                 }
@@ -761,7 +1151,12 @@ static void handleClick(void)
             return;
         }
 
-        if (hitRect(360.0f, 16.0f, 146.0f, 34.0f)) {
+        if (hitRect(320.0f, 16.0f, 84.0f, 34.0f)) {
+            helpOpen = !helpOpen;
+            return;
+        }
+
+        if (hitRect(410.0f, 16.0f, 102.0f, 34.0f)) {
             toggleFullScreenStage();
             return;
         }
@@ -771,7 +1166,7 @@ static void handleClick(void)
                 toggleRunState();
                 return;
             }
-            if (hitRect(516.0f, 16.0f, 100.0f, 34.0f)) {
+            if (hitRect(518.0f, 16.0f, 102.0f, 34.0f)) {
                 running = 0;
                 fullScreenStage = 0;
                 screen = SCR_HOME;
@@ -780,17 +1175,30 @@ static void handleClick(void)
             return;
         }
 
+        if (hitRect(154.0f, 51.0f, 62.0f, 13.0f)) {
+            cyclePalettePage(1);
+            return;
+        }
+
         {
+            int startIdx = palettePage * PAGE_SIZE;
+            int endIdx = startIdx + PAGE_SIZE;
             int i;
-            for (i = 0; i < BLK_COUNT; i++) {
-                int col = (i < 15) ? 0 : 1;
-                int row = (col == 0) ? i : (i - 15);
+            if (endIdx > BLK_COUNT) endIdx = BLK_COUNT;
+
+            for (i = startIdx; i < endIdx; i++) {
+                int localIdx = i - startIdx;
+                int col = (localIdx < 8) ? 0 : 1;
+                int row = (col == 0) ? localIdx : (localIdx - 8);
                 float bx = (col == 0) ? 14.0f : 118.0f;
-                float by = 66.0f + (float)row * 16.0f;
-                if (by + 13.0f < 310.0f && hitRect(bx, by, 98.0f, 13.0f)) {
+                float by = 68.0f + (float)row * 22.0f;
+                if (by + 16.0f < 252.0f && hitRect(bx, by, 98.0f, 16.0f)) {
+                    int trigMask = 0;
                     selectedBlk = i;
-                    if (i == BLK_IF_X) {
-                        pickerMode = PICK_IF_X_ACT;
+                    if (isButtonTriggerBlk(i, &trigMask)) {
+                        pendingTriggerBlk = i;
+                        pendingTriggerMask = trigMask;
+                        pickerMode = PICK_BTN_ACT;
                     } else if (i == BLK_IF_COND) {
                         pickerMode = PICK_IF_COND;
                     } else {
@@ -801,8 +1209,8 @@ static void handleClick(void)
             }
 
             for (i = 0; i < progLen; i++) {
-                float sy = 316.0f + (float)i * 11.0f;
-                if (sy + 9.0f < 436.0f && hitRect(14.0f, sy, 202.0f, 9.0f)) {
+                float sy = 266.0f + (float)i * 10.0f;
+                if (sy + 8.0f < 436.0f && hitRect(14.0f, sy, 202.0f, 8.0f)) {
                     int j;
                     for (j = i; j < progLen - 1; j++) prog[j] = prog[j + 1];
                     progLen--;
@@ -816,14 +1224,15 @@ static void handleClick(void)
             toggleRunState();
             return;
         }
-        if (hitRect(136.0f, 16.0f, 110.0f, 34.0f)) {
+        if (hitRect(134.0f, 16.0f, 96.0f, 34.0f)) {
             progLen = 0;
             running = 0;
             pc = 0;
             waitFrames = 0;
+            clearPenTrail();
             return;
         }
-        if (hitRect(516.0f, 16.0f, 100.0f, 34.0f)) {
+        if (hitRect(518.0f, 16.0f, 102.0f, 34.0f)) {
             running = 0;
             screen = SCR_HOME;
             return;
@@ -832,38 +1241,83 @@ static void handleClick(void)
 }
 
 /* ---------- Drawing ---------- */
+static void drawSpriteShape(float x, float y, float sz, int costume, int r, int g, int b)
+{
+    if (costume == 0) {
+        block25D(x, y, sz, sz, 6.0f, r, g, b);
+    } else if (costume == 1) {
+        float q = sz * 0.25f;
+        block25D(x + q, y, sz * 0.5f, sz, 5.0f, r, g, b);
+        block25D(x, y + q, sz, sz * 0.5f, 5.0f, r + 25, g + 25, b + 25);
+    } else if (costume == 2) {
+        float t = sz * 0.34f;
+        block25D(x + t, y, t, sz, 5.0f, r, g, b);
+        block25D(x, y + t, sz, t, 5.0f, r, g, b);
+    } else {
+        block25D(x, y + sz * 0.2f, sz * 0.7f, sz * 0.6f, 6.0f, r, g, b);
+        block25D(x + sz * 0.55f, y + sz * 0.32f, sz * 0.45f, sz * 0.36f, 6.0f, 255, 240, 120);
+    }
+}
+
 static void drawCursor(void)
 {
     box(curX + 2.0f, curY + 2.0f, 12.0f, 12.0f, 0, 0, 0);
-    box(curX, curY, 12.0f, 12.0f, 255, 95, 95);
-    box(curX + 3.0f, curY + 3.0f, 6.0f, 6.0f, 20, 20, 30);
+    box(curX, curY, 12.0f, 12.0f, 255, 110, 110);
+    box(curX + 3.0f, curY + 3.0f, 6.0f, 6.0f, 255, 255, 255);
 }
 
 static void drawHome(void)
 {
     int hov = hitRect(180.0f, 200.0f, 280.0f, 54.0f);
-    center(62.0f, 9.5f, "SCRATCH MINI", 90, 230, 255);
-    center(116.0f, 3.2f, "STICK CURSOR  X ADD  TRI UNDO", 225, 235, 250);
-    center(142.0f, 3.0f, "DPAD BLK/CLR  START RUN  SEL FULL", 170, 240, 205);
-    center(166.0f, 2.8f, "NO SAVE MODE  RESETS ON REBOOT", 255, 155, 170);
+    box(44.0f, 44.0f, 552.0f, 148.0f, 16, 22, 42);
+    box(44.0f, 44.0f, 552.0f, 3.0f, 85, 215, 255);
 
-    block25D(180.0f, 200.0f, 280.0f, 54.0f, hov ? 6.0f : 4.0f,
+    center(58.0f, 9.0f, "SCRATCH MINI", 95, 235, 255);
+    center(112.0f, 2.8f, "STICK CURSOR  X ADD  TRI UNDO", 235, 242, 255);
+    center(138.0f, 2.6f, "L1/R1 PAGES  START RUN  SEL FULL", 170, 245, 210);
+    center(164.0f, 2.5f, "CLICK HELP IN EDITOR FOR BLOCK GUIDE", 255, 215, 110);
+
+    block25D(180.0f, 204.0f, 280.0f, 54.0f, hov ? 6.0f : 4.0f,
              hov ? 90 : 45, hov ? 210 : 140, hov ? 130 : 230);
-    center(217.0f, 5.0f, "NEW PROJECT", 255, 255, 255);
+    center(221.0f, 5.0f, "NEW PROJECT", 255, 255, 255);
+}
+
+static void drawHelpCard(float x1, float y1, float x2, float y2)
+{
+    int hId = getInspectedBlockId();
+    int hr = 65, hg = 145, hb = 245;
+    float cw = (x2 - x1) - 24.0f;
+    float cx = x1 + 12.0f;
+    float cy = y2 - 84.0f;
+    char titleBuf[44];
+
+    if (cw < 160.0f) cw = 160.0f;
+    blkColor(hId, &hr, &hg, &hb);
+
+    box(cx - 2.0f, cy - 2.0f, cw + 4.0f, 74.0f, 255, 220, 95);
+    box(cx, cy, cw, 70.0f, 16, 22, 42);
+    box(cx, cy, cw, 4.0f, hr, hg, hb);
+
+    snprintf(titleBuf, sizeof(titleBuf), "HELP: %s", blkLabel(hId));
+    text(cx + 8.0f, cy + 10.0f, 2.25f, titleBuf, 255, 235, 120);
+    text(cx + 8.0f, cy + 32.0f, 2.15f, blkHelpLine1(hId), 240, 248, 255);
+    text(cx + 8.0f, cy + 52.0f, 2.15f, blkHelpLine2(hId), 155, 245, 185);
 }
 
 static void drawPickerOverlay(void)
 {
     int i;
-    box(24.0f, 64.0f, 592.0f, 326.0f, 18, 22, 42);
+    box(24.0f, 64.0f, 592.0f, 366.0f, 18, 22, 42);
     box(24.0f, 64.0f, 592.0f, 4.0f, 90, 210, 255);
 
-    if (pickerMode == PICK_IF_X_ACT) {
-        text(42.0f, 80.0f, 2.8f, "IF X DO WHAT", 120, 235, 255);
+    if (pickerMode == PICK_BTN_ACT) {
+        char hdr[40];
+        snprintf(hdr, sizeof(hdr), "%s DO WHAT", blkLabel(pendingTriggerBlk));
+        text(42.0f, 80.0f, 2.6f, hdr, 120, 235, 255);
     } else if (pickerMode == PICK_IF_COND) {
-        text(42.0f, 80.0f, 2.8f, "IF WHAT HAPPENS", 255, 215, 75);
+        text(42.0f, 80.0f, 2.6f, "IF WHAT HAPPENS", 255, 215, 75);
     } else if (pickerMode == PICK_IF_ACT) {
-        text(42.0f, 80.0f, 2.8f, "THEN DO WHAT", 140, 245, 160);
+        text(42.0f, 80.0f, 2.6f, "THEN DO WHAT", 140, 245, 160);
     }
 
     box(468.0f, 76.0f, 120.0f, 28.0f, 195, 65, 80);
@@ -874,28 +1328,25 @@ static void drawPickerOverlay(void)
             int col = i % 2;
             int row = i / 2;
             float px = 42.0f + (float)col * 278.0f;
-            float py = 122.0f + (float)row * 56.0f;
-            int hov = hitRect(px, py, 260.0f, 42.0f);
-            block25D(px, py, 260.0f, 38.0f, hov ? 4.0f : 2.5f,
+            float py = 118.0f + (float)row * 50.0f;
+            int hov = hitRect(px, py, 260.0f, 38.0f);
+            block25D(px, py, 260.0f, 34.0f, hov ? 4.0f : 2.5f,
                      hov ? 245 : 215, hov ? 195 : 165, hov ? 55 : 35);
-            text(px + 12.0f, py + 11.0f, 2.5f, condLabel(i), 255, 255, 255);
+            text(px + 12.0f, py + 10.0f, 2.3f, condLabel(i), 255, 255, 255);
         }
     } else {
         for (i = 0; i < ACT_COUNT; i++) {
             int col = i % 2;
             int row = i / 2;
             float px = 42.0f + (float)col * 278.0f;
-            float py = 114.0f + (float)row * 44.0f;
-            int hov = hitRect(px, py, 260.0f, 34.0f);
-            int r, g, b;
-            if (i <= ACT_BOUNCE && i != ACT_NEXT_COLOR && i != ACT_GROW_SIZE && i != ACT_SHRINK_SIZE) {
-                r = 55; g = 145; b = 250;
-            } else {
-                r = 165; g = 90; b = 245;
-            }
-            block25D(px, py, 260.0f, 30.0f, hov ? 3.5f : 2.0f,
+            float py = 110.0f + (float)row * 26.0f;
+            int hov = hitRect(px, py, 260.0f, 22.0f);
+            int r = 65, g = 145, b = 245;
+            if (i >= ACT_NEXT_COSTUME && i <= ACT_TOGGLE_VIS) { r = 155; g = 85; b = 245; }
+            else if (i >= ACT_STAMP) { r = 225; g = 135; b = 35; }
+            block25D(px, py, 260.0f, 18.0f, hov ? 2.5f : 1.5f,
                      hov ? r + 35 : r, hov ? g + 35 : g, hov ? b + 35 : b);
-            text(px + 12.0f, py + 8.0f, 2.3f, actLabel(i), 255, 255, 255);
+            text(px + 12.0f, py + 4.0f, 2.1f, actLabel(i), 255, 255, 255);
         }
     }
 }
@@ -903,72 +1354,143 @@ static void drawPickerOverlay(void)
 static void drawEditor(void)
 {
     float x1, y1, x2, y2;
+    char hud[64];
+    int i;
     getStageRect(&x1, &y1, &x2, &y2);
 
+    /* Top Bar Panel */
+    box(10.0f, 12.0f, 616.0f, 40.0f, 16, 21, 38);
+
     box(16.0f, 16.0f, 110.0f, 34.0f, running ? 220 : 50, running ? 80 : 185, 95);
-    text(36.0f, 26.0f, 3.5f, running ? "STOP" : "RUN", 255, 255, 255);
+    text(36.0f, 26.0f, 3.2f, running ? "STOP" : "RUN", 255, 255, 255);
 
     if (!fullScreenStage) {
-        box(136.0f, 16.0f, 110.0f, 34.0f, 170, 95, 45);
-        text(154.0f, 26.0f, 3.5f, "CLEAR", 255, 255, 255);
-        text(258.0f, 26.0f, 2.2f, "NO SAVE", 255, 140, 150);
+        box(134.0f, 16.0f, 96.0f, 34.0f, 175, 95, 45);
+        text(146.0f, 26.0f, 2.8f, "CLEAR", 255, 255, 255);
+        snprintf(hud, sizeof(hud), "SCR:%d", varScore);
+        text(238.0f, 26.0f, 2.25f, hud, 255, 220, 95);
     } else {
-        text(142.0f, 26.0f, 2.5f, btnXHeld ? "X:ON" : "X:OFF", 120, 240, 255);
-        text(244.0f, 26.0f, 2.5f, btnSqHeld ? "SQ:ON" : "SQ:OFF", 255, 210, 90);
+        snprintf(hud, sizeof(hud), "SCR:%d  T:%dS", varScore, timerFrames / 60);
+        text(142.0f, 26.0f, 2.4f, hud, 255, 220, 100);
     }
 
-    box(360.0f, 16.0f, 146.0f, 34.0f, fullScreenStage ? 55 : 70, fullScreenStage ? 165 : 115, fullScreenStage ? 135 : 195);
-    text(372.0f, 26.0f, 3.0f, fullScreenStage ? "EXIT FULL" : "FULLSCREEN", 255, 255, 255);
+    /* Dedicated HELP toggle button */
+    box(320.0f, 16.0f, 84.0f, 34.0f, helpOpen ? 225 : 55, helpOpen ? 175 : 105, helpOpen ? 45 : 175);
+    text(334.0f, 26.0f, 2.6f, "HELP", 255, 255, 255);
 
-    box(516.0f, 16.0f, 100.0f, 34.0f, 75, 75, 110);
-    text(538.0f, 26.0f, 3.5f, "BACK", 255, 255, 255);
+    box(410.0f, 16.0f, 102.0f, 34.0f, fullScreenStage ? 55 : 70, fullScreenStage ? 165 : 115, fullScreenStage ? 135 : 195);
+    text(420.0f, 26.0f, 2.4f, fullScreenStage ? "EXIT FULL" : "FULLSCREEN", 255, 255, 255);
+
+    box(518.0f, 16.0f, 102.0f, 34.0f, 80, 80, 118);
+    text(540.0f, 26.0f, 3.2f, "BACK", 255, 255, 255);
 
     if (!fullScreenStage) {
-        int i;
-        text(14.0f, 54.0f, 2.0f, "BLOCKS (DPAD/X)", 170, 210, 255);
-        for (i = 0; i < BLK_COUNT; i++) {
-            int col = (i < 15) ? 0 : 1;
-            int row = (col == 0) ? i : (i - 15);
+        int startIdx = palettePage * PAGE_SIZE;
+        int endIdx = startIdx + PAGE_SIZE;
+        char pgTag[16];
+        if (endIdx > BLK_COUNT) endIdx = BLK_COUNT;
+
+        /* Left Sidebar Frame */
+        box(10.0f, 56.0f, 212.0f, 382.0f, 15, 20, 36);
+
+        text(14.0f, 58.0f, 1.9f, "BLOCKS (L1/R1)", 180, 220, 255);
+        snprintf(pgTag, sizeof(pgTag), "P%d/%d", palettePage + 1, totalPages());
+        box(154.0f, 57.0f, 62.0f, 13.0f, 65, 105, 175);
+        text(161.0f, 59.0f, 1.6f, pgTag, 255, 255, 150);
+
+        for (i = startIdx; i < endIdx; i++) {
+            int localIdx = i - startIdx;
+            int col = (localIdx < 8) ? 0 : 1;
+            int row = (col == 0) ? localIdx : (localIdx - 8);
             float bx = (col == 0) ? 14.0f : 118.0f;
-            float by = 66.0f + (float)row * 16.0f;
+            float by = 73.0f + (float)row * 21.5f;
             float bw = 98.0f;
             int r, g, b;
-            int hov = hitRect(bx, by, bw, 13.0f);
+            int hov = hitRect(bx, by, bw, 16.0f);
             int sel = (i == selectedBlk);
-            if (by + 13.0f >= 310.0f) continue;
+            if (by + 16.0f >= 250.0f) continue;
             blkColor(i, &r, &g, &b);
             if (sel) {
-                box(bx - 2.0f, by - 1.0f, bw + 4.0f, 15.0f, 255, 245, 130);
+                box(bx - 2.0f, by - 1.0f, bw + 4.0f, 18.0f, 255, 245, 130);
             }
-            block25D(bx, by, bw, 12.0f, (hov || sel) ? 2.5f : 1.5f,
+            block25D(bx, by, bw, 15.0f, (hov || sel) ? 2.5f : 1.5f,
                      (hov || sel) ? r + 35 : r, (hov || sel) ? g + 35 : g, (hov || sel) ? b + 35 : b);
-            text(bx + 4.0f, by + 3.0f, 1.4f, blkLabel(i), 255, 255, 255);
+            text(bx + 4.0f, by + 4.0f, 1.5f, blkLabel(i), 255, 255, 255);
         }
 
-        text(14.0f, 304.0f, 1.8f, "SCRIPT (TRI UNDO)", 255, 215, 90);
+        box(14.0f, 248.0f, 202.0f, 2.0f, 60, 80, 120);
+        text(14.0f, 253.0f, 1.8f, "SCRIPT (TRI UNDO)", 255, 220, 95);
+
         for (i = 0; i < progLen; i++) {
-            float sy = 316.0f + (float)i * 11.0f;
-            char lineBuf[48];
+            float sy = 268.0f + (float)i * 10.5f;
+            char lineBuf[56];
             int r, g, b;
-            if (sy + 9.0f >= 436.0f) break;
+            if (sy + 8.5f >= 434.0f) break;
             blkColor(prog[i].blkId, &r, &g, &b);
             if (running && i == (pc > 0 ? pc - 1 : 0)) {
-                box(11.0f, sy - 1.0f, 208.0f, 11.0f, 255, 240, 110);
+                box(12.0f, sy - 1.0f, 206.0f, 10.5f, 255, 240, 110);
             }
-            box(14.0f, sy, 202.0f, 9.0f, r, g, b);
+            box(14.0f, sy, 202.0f, 8.5f, r, g, b);
             nodeDisplayText(&prog[i], lineBuf, sizeof(lineBuf));
-            text(20.0f, sy + 2.0f, 1.4f, lineBuf, 255, 255, 255);
+            text(18.0f, sy + 1.5f, 1.35f, lineBuf, 255, 255, 255);
         }
     }
 
-    box(x1 - 3.0f, y1 - 3.0f, x2 - x1 + 6.0f, y2 - y1 + 6.0f, 45, 55, 95);
-    box(x1, y1, x2 - x1, y2 - y1, 14, 18, 34);
-    text(x1 + 8.0f, y1 + 8.0f, 2.5f, fullScreenStage ? "FULLSCREEN STAGE" : "STAGE", 120, 150, 190);
+    /* Stage Box */
+    box(x1 - 3.0f, y1 - 3.0f, x2 - x1 + 6.0f, y2 - y1 + 6.0f, 52, 66, 112);
+    if (flashFrames > 0) {
+        box(x1, y1, x2 - x1, y2 - y1, 105, 125, 180);
+    } else {
+        box(x1, y1, x2 - x1, y2 - y1, 13, 17, 32);
+    }
+    snprintf(hud, sizeof(hud), "T:%dS  PEN:%s", timerFrames / 60, penDown ? "ON" : "OFF");
+    text(x1 + 8.0f, y1 + 8.0f, 2.2f, hud, 140, 180, 225);
 
+    /* Pen Trail & Stamps */
+    for (i = 0; i < MAX_TRAIL; i++) {
+        if (trail[i].active) {
+            int tr, tg, tb;
+            spriteColor(trail[i].colorIdx, &tr, &tg, &tb);
+            if (trail[i].size <= 8) {
+                box(trail[i].x + 6.0f, trail[i].y + 6.0f, 6.0f, 6.0f, tr, tg, tb);
+            } else {
+                drawSpriteShape(trail[i].x, trail[i].y, (float)trail[i].size,
+                                trail[i].costume, tr * 75 / 100, tg * 75 / 100, tb * 75 / 100);
+            }
+        }
+    }
+
+    /* Active Clones */
+    for (i = 0; i < MAX_CLONES; i++) {
+        if (clones[i].life > 0) {
+            int cr, cg, cb;
+            spriteColor(clones[i].colorIdx, &cr, &cg, &cb);
+            block25D(clones[i].x, clones[i].y, 10.0f, 10.0f, 3.0f, cr, cg, cb);
+        }
+    }
+
+    /* Main Sprite */
     if (spVisible) {
         int sr, sg, sb;
         spriteColor(spColorIdx, &sr, &sg, &sb);
-        block25D(spX, spY, (float)spSize, (float)spSize, 6.0f, sr, sg, sb);
+        drawSpriteShape(spX, spY, (float)spSize, spCostume, sr, sg, sb);
+
+        if (sayMode != 0) {
+            char sayBuf[24];
+            float bx = spX;
+            float by = spY - 24.0f;
+            if (by < y1 + 4.0f) by = spY + (float)spSize + 4.0f;
+            if (sayMode == 1) snprintf(sayBuf, sizeof(sayBuf), "HELLO!");
+            else if (sayMode == 2) snprintf(sayBuf, sizeof(sayBuf), "SCR:%d", varScore);
+            else snprintf(sayBuf, sizeof(sayBuf), "EVENT!");
+            box(bx - 2.0f, by - 2.0f, 76.0f, 18.0f, 245, 245, 255);
+            text(bx + 3.0f, by + 2.0f, 2.1f, sayBuf, 20, 30, 60);
+        }
+    }
+
+    /* Optional Help Card inside Stage when HELP is active */
+    if (helpOpen && pickerMode == PICK_NONE) {
+        drawHelpCard(x1, y1, x2, y2);
     }
 
     if (pickerMode != PICK_NONE) {
@@ -1047,11 +1569,7 @@ int main(int argc, char *argv[])
             }
         }
 
-        btnXHeld = (down & PAD_CROSS) != 0;
-        btnSqHeld = (down & PAD_SQUARE) != 0;
-        btnTriHeld = (down & PAD_TRIANGLE) != 0;
-        btnCirHeld = (down & PAD_CIRCLE) != 0;
-
+        heldButtons = down;
         hit = down & ~old;
         old = down;
 
@@ -1063,19 +1581,26 @@ int main(int argc, char *argv[])
         if (curY > 432.0f) curY = 432.0f;
 
         if (screen == SCR_EDITOR && !fullScreenStage && pickerMode == PICK_NONE) {
+            if (hit & PAD_L1) cyclePalettePage(-1);
+            if (hit & PAD_R1) cyclePalettePage(1);
+
             if (hit & PAD_UP) {
                 selectedBlk = (selectedBlk - 1 + BLK_COUNT) % BLK_COUNT;
+                syncPageWithSelected();
             }
             if (hit & PAD_DOWN) {
                 selectedBlk = (selectedBlk + 1) % BLK_COUNT;
+                syncPageWithSelected();
             }
             if (hit & PAD_LEFT) {
-                if (selectedBlk >= 15) selectedBlk -= 15;
+                if (selectedBlk >= 8) selectedBlk -= 8;
                 else selectedBlk = (selectedBlk - 1 + BLK_COUNT) % BLK_COUNT;
+                syncPageWithSelected();
             }
             if (hit & PAD_RIGHT) {
-                if (selectedBlk < 15 && selectedBlk + 15 < BLK_COUNT) selectedBlk += 15;
+                if (selectedBlk + 8 < BLK_COUNT) selectedBlk += 8;
                 else selectedBlk = (selectedBlk + 1) % BLK_COUNT;
+                syncPageWithSelected();
             }
         }
 
