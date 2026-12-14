@@ -1,4 +1,4 @@
-/* PAST SELF 2.5D - an original PS2 game with fake-3D graphics & SPU2 synth sound.
+/* PAST SELF 2.5D - an original PS2 game with fake-3D graphics & 2-pad DualShock co-op.
    Every orb you take creates a ghost that replays how you got it. */
 #include <tamtypes.h>
 #include <kernel.h>
@@ -8,7 +8,6 @@
 #include <libpad.h>
 #include <gsKit.h>
 #include <dmaKit.h>
-#include <audsrv.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -48,63 +47,12 @@ static GSGLOBAL *gs;
 static char padBuf1[256] __attribute__((aligned(64)));
 static char padBuf2[256] __attribute__((aligned(64)));
 
-/* ---------- SPU2 procedural audio (audsrv) ---------- */
-static int audioReady = 0;
-
-enum {
-    SFX_ORB = 0,
-    SFX_DASH,
-    SFX_WARP,
-    SFX_FREEZE,
-    SFX_PULSE,
-    SFX_OVER,
-    SFX_COUNT
-};
-
-#define SFX_SAMPLES 2205  /* 0.10s at 22050Hz */
-static short sfxBuf[SFX_COUNT][SFX_SAMPLES] __attribute__((aligned(64)));
-
-static void buildSfx(void)
-{
-    int s, i;
-    for (s = 0; s < SFX_COUNT; s++) {
-        int phase = 0;
-        for (i = 0; i < SFX_SAMPLES; i++) {
-            int freq = 440;
-            int env = (SFX_SAMPLES - i) * 14000 / SFX_SAMPLES;
-            if (s == SFX_ORB) {
-                freq = (i < SFX_SAMPLES / 2) ? 580 : 880;
-            } else if (s == SFX_DASH) {
-                freq = 720 - (i * 480 / SFX_SAMPLES);
-            } else if (s == SFX_WARP) {
-                freq = ((i / 220) % 2 == 0) ? 660 : 990;
-            } else if (s == SFX_FREEZE) {
-                freq = 1100 - (i * 300 / SFX_SAMPLES);
-            } else if (s == SFX_PULSE) {
-                freq = 190 - (i * 110 / SFX_SAMPLES);
-            } else if (s == SFX_OVER) {
-                freq = 440 - (i * 300 / SFX_SAMPLES);
-            }
-            phase += freq;
-            if (phase >= 22050) phase -= 22050;
-            sfxBuf[s][i] = (short)((phase < 11025) ? env : -env);
-        }
-    }
-}
-
-static void playSfx(int id)
-{
-    if (!audioReady || id < 0 || id >= SFX_COUNT) return;
-    audsrv_play_audio((const char *)sfxBuf[id], SFX_SAMPLES * (int)sizeof(short));
-}
-
 /* ---------- 2.5D perspective projection & drawing ---------- */
-/* Maps logical arena coordinates (AX1..AX2, AY1..AY2) into a tilted 3D floor */
 static void project25D(float lx, float ly, float *sx, float *sy, float *scale)
 {
-    float nx = (lx - 320.0f) / 300.0f;                 /* -1.0 .. +1.0 */
-    float ny = (ly - (float)AY1) / (float)(AY2 - AY1); /*  0.0 (far) .. 1.0 (near) */
-    float persp = 0.66f + 0.34f * ny;                  /* foreshortening factor */
+    float nx = (lx - 320.0f) / 300.0f;
+    float ny = (ly - (float)AY1) / (float)(AY2 - AY1);
+    float persp = 0.66f + 0.34f * ny;
     *scale = persp;
     *sx = 320.0f + nx * 295.0f * persp;
     *sy = 108.0f + ny * 305.0f;
@@ -126,7 +74,6 @@ static void box(float x, float y, float w, float h, int r, int g, int b)
                       GS_SETREG_RGBAQ(clampC(r), clampC(g), clampC(b), 0x80, 0));
 }
 
-/* Draws an extruded 3D block with shadow, front depth face, and lit top face */
 static void block3D(float lx, float ly, float w, float h, float height3D,
                     float floatZ, int r, int g, int b)
 {
@@ -145,13 +92,13 @@ static void block3D(float lx, float ly, float w, float h, float height3D,
     /* ground shadow */
     box(sx + 2.0f * sc, sy + 3.0f * sc, sw, sh, 4, 4, 14);
 
-    /* extruded front/side wall (darker shade for 3D depth) */
+    /* extruded front/side depth wall */
     box(sx, sy - sfloat, sw, sh, r * 55 / 100, g * 55 / 100, b * 55 / 100);
 
-    /* top face (brighter lit surface lifted by height3D) */
+    /* lit top face */
     box(sx, sy - sh3d - sfloat, sw, sh, r, g, b);
 
-    /* subtle top specular edge */
+    /* top highlight edge */
     box(sx, sy - sh3d - sfloat, sw, 2.0f * sc, r + 35, g + 35, b + 35);
 }
 
@@ -243,7 +190,6 @@ static void die(void)
     pulseActiveT = 0;
     combo = 0;
     comboT = 0;
-    playSfx(SFX_OVER);
     state = OVER;
 }
 
@@ -267,18 +213,15 @@ static void update(float dx, float dy, float p2dx, float p2dy,
     if (dash && !dashT && !dashActiveT) {
         dashActiveT = DASH_DUR;
         dashT = DASH_CD;
-        playSfx(SFX_DASH);
     }
     if (p2Active && p2dash && !p2DashT && !p2DashActiveT) {
         p2DashActiveT = DASH_DUR;
         p2DashT = DASH_CD;
-        playSfx(SFX_DASH);
     }
 
     if ((freeze || (p2Active && p2freeze)) && !freezeT && !freezeActiveT) {
         freezeActiveT = FREEZE_DUR;
         freezeT = FREEZE_CD;
-        playSfx(SFX_FREEZE);
     }
 
     if ((pulse || (p2Active && p2pulse)) && !pulseT && !pulseActiveT) {
@@ -286,7 +229,6 @@ static void update(float dx, float dy, float p2dx, float p2dy,
         pulseT = PULSE_CD;
         if (safeT < 15) safeT = 15;
         if (p2Active && p2SafeT < 15) p2SafeT = 15;
-        playSfx(SFX_PULSE);
     }
 
     if (dashActiveT > 0) {
@@ -354,7 +296,6 @@ static void update(float dx, float dy, float p2dx, float p2dy,
         py = (float)p.y;
         safeT = 60;
         warpT = WARP_CD;
-        playSfx(SFX_WARP);
     }
     if (p2Active && p2warp && !p2WarpT && score > 0) {
         Pt p = ghostPos(&ghost[(score - 1) % MAXG]);
@@ -362,7 +303,6 @@ static void update(float dx, float dy, float p2dx, float p2dy,
         p2y = (float)p.y;
         p2SafeT = 60;
         p2WarpT = WARP_CD;
-        playSfx(SFX_WARP);
     }
 
     if (tapeLen >= TAPE) {
@@ -392,7 +332,6 @@ static void update(float dx, float dy, float p2dx, float p2dy,
 
         safeT = 45;
         if (p2Active) p2SafeT = 45;
-        playSfx(SFX_ORB);
         placeOrb();
     }
 
@@ -424,7 +363,6 @@ static void drawArena25D(void)
     int bg = freezeActiveT > 0 ? 150 : 40;
     int bb = freezeActiveT > 0 ? 195 : 85;
 
-    /* 3D perspective floor grid rows */
     for (row = 0; row <= 8; row++) {
         float ly = (float)AY1 + (float)row * (float)(AY2 - AY1) / 8.0f;
         float lx, rx, sy, sc;
@@ -433,7 +371,6 @@ static void drawArena25D(void)
         box(lx, sy, rx - lx, (row == 0 || row == 8) ? 3.0f : 1.5f, br, bg, bb);
     }
 
-    /* 3D perspective floor grid depth columns */
     for (col = 0; col <= 10; col++) {
         float lx = (float)AX1 + (float)col * (float)(AX2 - AX1) / 10.0f;
         int seg;
@@ -443,12 +380,11 @@ static void drawArena25D(void)
             float sx0, sy0, sc0, sx1, sy1, sc1;
             project25D(lx, y0, &sx0, &sy0, &sc0);
             project25D(lx, y1, &sx1, &sy1, &sc1);
-            box((sx0 + sx1) * 0.5f, sy0, (col == 0 || col == 10) ? 3.0f : 1.5f, sy1 - sy0 + 1.0f,
-                br, bg, bb);
+            box((sx0 + sx1) * 0.5f, sy0, (col == 0 || col == 10) ? 3.0f : 1.5f,
+                sy1 - sy0 + 1.0f, br, bg, bb);
         }
     }
 
-    /* Back wall 3D extrusion */
     {
         float lx, rx, sy, sc;
         project25D((float)AX1, (float)AY1, &lx, &sy, &sc);
@@ -476,7 +412,6 @@ static void draw(void)
 
     drawArena25D();
 
-    /* ghost breadcrumb trails on the 3D floor */
     for (i = 0; i < ghostCount(); i++) {
         int newest = (i == (score - 1) % MAXG);
         int step;
@@ -491,7 +426,6 @@ static void draw(void)
         }
     }
 
-    /* pulse 3D shockwave ring on floor */
     if (pulseActiveT > 0) {
         float rad = (float)((PULSE_DUR - pulseActiveT) * 4 + 12);
         float sx0, sy0, sc0, sx1, sy1, sc1;
@@ -501,7 +435,6 @@ static void draw(void)
         box(sx0, sy1, sx1 - sx0, 2.5f, 120, 255, 220);
     }
 
-    /* floating 3D orb with vertical bobbing */
     {
         int bobStep = (ticks % 40) - 20;
         float bob = (float)(20 - abs(bobStep)) * 0.25f + 4.0f;
@@ -512,7 +445,6 @@ static void draw(void)
         }
     }
 
-    /* 3D extruded ghosts */
     for (i = 0; i < ghostCount(); i++) {
         int newest = (i == (score - 1) % MAXG);
         Pt p = ghostPos(&ghost[i]);
@@ -522,7 +454,6 @@ static void draw(void)
         block3D((float)p.x, (float)p.y, (float)SIZE, (float)SIZE, 12.0f, 0.0f, gr, gg, gb);
     }
 
-    /* 3D extruded Player 1 */
     if (dashActiveT > 0) {
         block3D(px - 2.0f, py - 2.0f, (float)SIZE + 4.0f, (float)SIZE + 4.0f,
                 16.0f, 2.0f, 130, 255, 200);
@@ -533,7 +464,6 @@ static void draw(void)
                 10.0f, 0.0f, 80, 220, 255);
     }
 
-    /* 3D extruded Player 2 */
     if (p2Active) {
         if (p2DashActiveT > 0) {
             block3D(p2x - 2.0f, p2y - 2.0f, (float)SIZE + 4.0f, (float)SIZE + 4.0f,
@@ -546,7 +476,6 @@ static void draw(void)
         }
     }
 
-    /* top HUD */
     snprintf(s, sizeof s, "SCORE %d", score);
     text(20.0f, 10.0f, 3.5f, s, 255, 255, 255);
 
@@ -574,7 +503,6 @@ static void draw(void)
     snprintf(s, sizeof s, "BEST %d", best);
     text(500.0f, 10.0f, 3.5f, s, 160, 160, 160);
 
-    /* orb timer bar */
     box(20.0f, 48.0f, (float)((TAPE - tapeLen) * 600 / TAPE), 8.0f,
         tapeLen > TAPE - 180 ? 255 : 80,
         tapeLen > TAPE - 180 ? 60 : 220, 120);
@@ -593,8 +521,6 @@ static void draw(void)
 /* ---------- system ---------- */
 static void initSystem(void)
 {
-    struct audsrv_fmt_t fmt;
-
     SifInitRpc(0);
     while (!SifIopReset("", 0)) {}
     while (!SifIopSync()) {}
@@ -605,21 +531,106 @@ static void initSystem(void)
         SifLoadModule("rom0:PADMAN", 0, NULL) < 0)
         SleepThread();
 
-    /* Load SPU2 sound modules from PS2 ROM */
-    if (SifLoadModule("rom0:LIBSD", 0, NULL) >= 0 &&
-        SifLoadModule("rom0:AUDSRV", 0, NULL) >= 0) {
-        if (audsrv_init() == 0) {
-            fmt.bits = 16;
-            fmt.freq = 22050;
-            fmt.channels = 1;
-            if (audsrv_set_format(&fmt) == 0) {
-                audsrv_set_volume(MAX_VOLUME);
-                buildSfx();
-                audioReady = 1;
-            }
-        }
-    }
-
     padInit(0);
     padPortOpen(0, 0, padBuf1);
-    padPo
+    padPortOpen(1, 0, padBuf2);
+
+    gs = gsKit_init_global();
+    gs->PSM = GS_PSM_CT24;
+    gs->PSMZ = GS_PSMZ_16S;
+    gs->ZBuffering = GS_SETTING_OFF;
+    gs->DoubleBuffering = GS_SETTING_ON;
+    dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
+                D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
+    dmaKit_chan_init(DMA_CHANNEL_GIF);
+    gsKit_init_screen(gs);
+    gsKit_mode_switch(gs, GS_ONESHOT);
+}
+
+static void readPad(int port, int *analogAsked, struct padButtonStatus *b,
+                    u32 *down, float *dx, float *dy)
+{
+    int st = padGetState(port, 0);
+    *down = 0;
+    *dx = 0.0f;
+    *dy = 0.0f;
+
+    if (st == PAD_STATE_STABLE || st == PAD_STATE_FINDCTP1) {
+        if (!(*analogAsked)) {
+            padSetMainMode(port, 0, PAD_MMODE_DUALSHOCK, PAD_MMODE_LOCK);
+            *analogAsked = 1;
+        } else if (padRead(port, 0, b) != 0) {
+            *down = 0xffffu ^ b->btns;
+            if ((b->mode >> 4) == 0x7) {
+                if (b->ljoy_h < 64) *dx = -1.0f;
+                if (b->ljoy_h > 192) *dx = 1.0f;
+                if (b->ljoy_v < 64) *dy = -1.0f;
+                if (b->ljoy_v > 192) *dy = 1.0f;
+            }
+            if (*down & PAD_LEFT) *dx = -1.0f;
+            if (*down & PAD_RIGHT) *dx = 1.0f;
+            if (*down & PAD_UP) *dy = -1.0f;
+            if (*down & PAD_DOWN) *dy = 1.0f;
+        }
+    }
+}
+
+int main(int argc, char *argv[])
+{
+    struct padButtonStatus b1, b2;
+    u32 old1 = 0, old2 = 0;
+    int analogAsked1 = 0, analogAsked2 = 0;
+    (void)argc;
+    (void)argv;
+    initSystem();
+
+    for (;;) {
+        u32 down1 = 0, hit1, down2 = 0, hit2;
+        float dx1 = 0.0f, dy1 = 0.0f, dx2 = 0.0f, dy2 = 0.0f;
+
+        readPad(0, &analogAsked1, &b1, &down1, &dx1, &dy1);
+        readPad(1, &analogAsked2, &b2, &down2, &dx2, &dy2);
+
+        hit1 = down1 & ~old1;
+        hit2 = down2 & ~old2;
+        old1 = down1;
+        old2 = down2;
+
+        if (state == PLAY) {
+            ticks++;
+            if ((hit1 & PAD_SELECT) || (hit2 & PAD_SELECT)) {
+                state = PAUSED;
+            } else {
+                if ((hit1 & PAD_L1) || (hit2 & PAD_START)) {
+                    p2Active = !p2Active;
+                    if (p2Active) {
+                        p2x = px + 24.0f;
+                        p2y = py;
+                        if (p2x > (float)(AX2 - SIZE)) p2x = px - 24.0f;
+                        p2SafeT = 60;
+                    }
+                }
+                update(dx1, dy1, dx2, dy2,
+                       (hit1 & PAD_CROSS) != 0,
+                       (hit1 & PAD_SQUARE) != 0,
+                       (hit1 & PAD_TRIANGLE) != 0,
+                       (hit1 & PAD_CIRCLE) != 0,
+                       (hit2 & PAD_CROSS) != 0,
+                       (hit2 & PAD_SQUARE) != 0,
+                       (hit2 & PAD_TRIANGLE) != 0,
+                       (hit2 & PAD_CIRCLE) != 0);
+            }
+        } else if (state == PAUSED) {
+            if ((hit1 & PAD_SELECT) || (hit2 & PAD_SELECT)) state = PLAY;
+            else if ((hit1 & PAD_START) || (hit2 & PAD_START)) newGame();
+        } else {
+            ticks++;
+            if ((hit1 & PAD_START) || (hit2 & PAD_START)) newGame();
+        }
+
+        draw();
+        gsKit_queue_exec(gs);
+        gsKit_sync_flip(gs);
+    }
+    return 0;
+}
