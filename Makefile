@@ -5,7 +5,7 @@ GSKIT ?= /usr/local/ps2dev/gsKit
 PS2SDK ?= /usr/local/ps2dev/ps2sdk
 
 EE_INCS += -I$(GSKIT)/include -I$(GSKIT)/ee/dma/include -I$(GSKIT)/ee/gs/include
-EE_LIB_DIR += -L$(GSKIT)/lib
+EE_LIB_DIR += -L$(GSKIT)/lib -L$(GSKIT)/ee/dma/lib -L$(GSKIT)/ee/gs/lib
 EE_LIBS = -lgskit -ldmakit -lpad -lkernel
 
 all: $(EE_BIN)
