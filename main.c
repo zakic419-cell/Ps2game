@@ -1,9 +1,9 @@
-/* SCRATCH MINI ENGINE v4 (NO SAVE) - PS2 gsKit + libpad
+/* SCRATCH MINI ENGINE v6 FIXED COLORS & +/- SIGNS (NO SAVE) - PS2 gsKit + libpad
    Everything lives in RAM and resets on reboot.
    - Left Analog Stick moves virtual cursor; X selects/clicks; TRIANGLE undoes/pops last block.
-   - D-Pad (Up/Down/Left/Right) cycles/selects blocks & highlights/switches block colors.
+   - D-Pad (Up/Down/Left/Right) cycles/selects blocks & moves across columns.
    - START runs/stops script; SELECT toggles Fullscreen Stage.
-   - Rich set of Scratch-like Motion, Looks, Sensing, Control & Logic blocks. */
+   - Rich set of Scratch-like Motion, Looks, Sensing, Control & Counter blocks. */
 #include <tamtypes.h>
 #include <kernel.h>
 #include <sifrpc.h>
@@ -40,7 +40,7 @@ enum {
     BLK_SHRINK_SIZE,     /* shrink sprite size slightly */
     BLK_TOGGLE_VIS,      /* show / hide sprite */
 
-    /* Sensing & Control blocks (Orange / Amber) */
+    /* Sensing & Control blocks (Yellow / Gold) */
     BLK_IF_X_PRESSED,    /* if CROSS held, dash/step forward */
     BLK_IF_SQ_PRESSED,   /* if SQUARE held, fast stick move + bounce */
     BLK_IF_CIR_PRESSED,  /* if CIRCLE held, cycle color & bounce */
@@ -73,7 +73,7 @@ static int screen = SCR_HOME;
 static float curX = 320.0f;
 static float curY = 224.0f;
 
-/* Analog stick state for cursor, and D-Pad for block selection/color cycling */
+/* Analog stick state for cursor */
 static float stickX = 0.0f;
 static float stickY = 0.0f;
 static int btnXHeld = 0;
@@ -81,9 +81,8 @@ static int btnSqHeld = 0;
 static int btnTriHeld = 0;
 static int btnCirHeld = 0;
 
-/* Block palette navigation & color theme cycling */
+/* Block palette navigation & RNG */
 static int selectedBlk = 0;
-static int colorCycleOffset = 0;
 static int rngSeed = 1337;
 
 /* Sprite state (in RAM only) */
@@ -149,16 +148,30 @@ static const unsigned short AZ[26] = {
 static const unsigned short NUM[10] = {
     075557,026227,071747,071717,055711,074717,074757,071111,075757,075717 };
 
-static void text(float x, float y, float s, const char *t, int r, int g, int b)
+static void drawGlyphRaw(float x, float y, float s, const char *t, int r, int g, int b)
 {
-    for (; *t; t++, x += 4.0f * s) {
+    for (; *t; t++, x += 4.2f * s) {
         int bits = 0, i;
         if (*t >= 'A' && *t <= 'Z') bits = AZ[*t - 'A'];
         else if (*t >= '0' && *t <= '9') bits = NUM[*t - '0'];
+        else if (*t == '-') bits = 000700;
+        else if (*t == '+') bits = 027200;
+        else if (*t == ':') bits = 002020;
+        else if (*t == '/') bits = 011244;
         for (i = 0; i < 15; i++)
             if (bits & (1 << (14 - i)))
-                box(x + (float)(i % 3) * s, y + (float)(i / 3) * s, s, s, r, g, b);
+                box(x + (float)(i % 3) * s, y + (float)(i / 3) * s, s + 0.35f, s + 0.35f, r, g, b);
     }
+}
+
+static void text(float x, float y, float s, const char *t, int r, int g, int b)
+{
+    float scale = (s < 2.2f) ? 2.2f : s;
+    drawGlyphRaw(x - 1.0f, y, scale, t, 5, 6, 12);
+    drawGlyphRaw(x + 1.0f, y, scale, t, 5, 6, 12);
+    drawGlyphRaw(x, y - 1.0f, scale, t, 5, 6, 12);
+    drawGlyphRaw(x, y + 1.0f, scale, t, 5, 6, 12);
+    drawGlyphRaw(x, y, scale, t, r, g, b);
 }
 
 static void center(float y, float s, const char *t, int r, int g, int b)
@@ -348,10 +361,10 @@ static int isKeyPressed(int buttonMask)
 static const char *blkLabel(int id)
 {
     switch (id) {
-        case BLK_MOVE_RX:        return "X +10";
-        case BLK_MOVE_LX:        return "X -10";
-        case BLK_MOVE_DY:        return "Y +10";
-        case BLK_MOVE_UY:        return "Y -10";
+        case BLK_MOVE_RX:        return "X + 10";
+        case BLK_MOVE_LX:        return "X - 10";
+        case BLK_MOVE_DY:        return "Y + 10";
+        case BLK_MOVE_UY:        return "Y - 10";
         case BLK_STICK_STEP:     return "STICK MOVE";
         case BLK_BOUNCE:         return "BOUNCE EDGE";
         case BLK_GOTO_CENTER:    return "GO CENTER";
@@ -385,15 +398,15 @@ static const char *blkLabel(int id)
 
 static void blkColor(int id, int *r, int *g, int *b)
 {
-    int baseCategory = 0;
-    if (id <= BLK_TURN_CW || (id >= BLK_SET_X_LEFT && id <= BLK_SET_Y_BOT)) baseCategory = 0;
-    else if (id <= BLK_TOGGLE_VIS || id == BLK_SIZE_RESET || id == BLK_SHOW_SPRITE || id == BLK_HIDE_SPRITE) baseCategory = 1;
-    else baseCategory = 2;
-
-    switch ((baseCategory + colorCycleOffset) % 3) {
-        case 0:  *r = 55;  *g = 145; *b = 250; break;
-        case 1:  *r = 165; *g = 90;  *b = 245; break;
-        default: *r = 235; *g = 140; *b = 45;  break;
+    if (id <= BLK_TURN_CW || (id >= BLK_SET_X_LEFT && id <= BLK_SET_Y_BOT)) {
+        /* Blue: Motion */
+        *r = 55; *g = 145; *b = 250;
+    } else if (id <= BLK_TOGGLE_VIS || id == BLK_SIZE_RESET || id == BLK_SHOW_SPRITE || id == BLK_HIDE_SPRITE) {
+        /* Purple: Looks / Sound style */
+        *r = 165; *g = 90; *b = 245;
+    } else {
+        /* Yellow / Gold: Control & Sensing */
+        *r = 230; *g = 185; *b = 35;
     }
 }
 
@@ -582,7 +595,6 @@ static void handleClick(void)
     }
 
     if (screen == SCR_EDITOR) {
-        /* FULL / EXIT FULL button */
         if (hitRect(360.0f, 16.0f, 146.0f, 34.0f)) {
             toggleFullScreenStage();
             return;
@@ -678,10 +690,10 @@ static void drawCursor(void)
 static void drawHome(void)
 {
     int hov = hitRect(180.0f, 200.0f, 280.0f, 54.0f);
-    center(68.0f, 10.0f, "SCRATCH MINI", 80, 220, 255);
-    center(120.0f, 3.0f, "STICK CURSOR  X ADD  TRI UNDO", 190, 205, 230);
-    center(145.0f, 2.8f, "DPAD BLK/CLR  START RUN  SEL FULL", 150, 225, 190);
-    center(168.0f, 2.6f, "NO SAVE MODE  RESETS ON REBOOT", 255, 130, 150);
+    center(62.0f, 9.5f, "SCRATCH MINI", 90, 230, 255);
+    center(116.0f, 3.2f, "STICK CURSOR  X ADD  TRI UNDO", 225, 235, 250);
+    center(142.0f, 3.0f, "DPAD BLK/CLR  START RUN  SEL FULL", 170, 240, 205);
+    center(166.0f, 2.8f, "NO SAVE MODE  RESETS ON REBOOT", 255, 155, 170);
 
     block25D(180.0f, 200.0f, 280.0f, 54.0f, hov ? 6.0f : 4.0f,
              hov ? 90 : 45, hov ? 210 : 140, hov ? 130 : 230);
@@ -693,7 +705,6 @@ static void drawEditor(void)
     float x1, y1, x2, y2;
     getStageRect(&x1, &y1, &x2, &y2);
 
-    /* Top control bar */
     box(16.0f, 16.0f, 110.0f, 34.0f, running ? 220 : 50, running ? 80 : 185, 95);
     text(36.0f, 26.0f, 3.5f, running ? "STOP" : "RUN", 255, 255, 255);
 
@@ -748,7 +759,6 @@ static void drawEditor(void)
         }
     }
 
-    /* Stage / Arena */
     box(x1 - 3.0f, y1 - 3.0f, x2 - x1 + 6.0f, y2 - y1 + 6.0f, 45, 55, 95);
     box(x1, y1, x2 - x1, y2 - y1, 14, 18, 34);
     text(x1 + 8.0f, y1 + 8.0f, 2.5f, fullScreenStage ? "FULLSCREEN STAGE" : "STAGE", 120, 150, 190);
@@ -789,6 +799,10 @@ static void initSystem(void)
     gs->PSMZ = GS_PSMZ_16S;
     gs->ZBuffering = GS_SETTING_OFF;
     gs->DoubleBuffering = GS_SETTING_ON;
+    if (gs->Height < 448) {
+        gs->Width = 640;
+        gs->Height = 448;
+    }
     dmaKit_init(D_CTRL_RELE_OFF, D_CTRL_MFD_OFF, D_CTRL_STS_UNSPEC,
                 D_CTRL_STD_OFF, D_CTRL_RCYC_8, 1 << DMA_CHANNEL_GIF);
     dmaKit_chan_init(DMA_CHANNEL_GIF);
@@ -835,7 +849,6 @@ int main(int argc, char *argv[])
         hit = down & ~old;
         old = down;
 
-        /* Left analog stick moves virtual cursor */
         curX += stickX * 4.5f;
         curY += stickY * 4.5f;
         if (curX < 4.0f) curX = 4.0f;
@@ -844,7 +857,6 @@ int main(int argc, char *argv[])
         if (curY > 432.0f) curY = 432.0f;
 
         if (screen == SCR_EDITOR && !fullScreenStage) {
-            /* D-Pad Up/Down cycles block selection; Left/Right cycles block colors */
             if (hit & PAD_UP) {
                 selectedBlk = (selectedBlk - 1 + BLK_COUNT) % BLK_COUNT;
             }
@@ -852,10 +864,12 @@ int main(int argc, char *argv[])
                 selectedBlk = (selectedBlk + 1) % BLK_COUNT;
             }
             if (hit & PAD_LEFT) {
-                colorCycleOffset = (colorCycleOffset + 2) % 3;
+                if (selectedBlk >= 14) selectedBlk -= 14;
+                else selectedBlk = (selectedBlk - 1 + BLK_COUNT) % BLK_COUNT;
             }
             if (hit & PAD_RIGHT) {
-                colorCycleOffset = (colorCycleOffset + 1) % 3;
+                if (selectedBlk < 14 && selectedBlk + 14 < BLK_COUNT) selectedBlk += 14;
+                else selectedBlk = (selectedBlk + 1) % BLK_COUNT;
             }
         }
 
