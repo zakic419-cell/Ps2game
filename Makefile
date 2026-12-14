@@ -1,13 +1,7 @@
 EE_BIN = pastself.elf
-
 EE_OBJS = main.o
-
-GSKIT ?= /usr/local/ps2dev/gsKit
-PS2SDK ?= /usr/local/ps2dev/ps2sdk
-
-EE_INCS += -I$(GSKIT)/include -I$(GSKIT)/ee/dma/include -I$(GSKIT)/ee/gs/include
-EE_LDFLAGS += -L$(GSKIT)/lib -L$(GSKIT)/ee/dma/lib -L$(GSKIT)/ee/gs/lib
-EE_LIBS = -lgskit -ldmakit -lpad -lkernel
+EE_INCS += -I/usr/local/ps2dev/gsKit/include -I/usr/local/ps2dev/gsKit/ee/dma/include -I/usr/local/ps2dev/gsKit/ee/gs/include
+EE_LIBS += -L/usr/local/ps2dev/gsKit/lib -L/usr/local/ps2dev/gsKit/ee/gs/lib -lgskit -ldmakit -lpad -lmc -lkernel
 
 all: $(EE_BIN)
 
