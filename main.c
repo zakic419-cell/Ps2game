@@ -1,20 +1,24 @@
-/* SCRATCH MINI ENGINE v11 UI POLISH & IN-APP HELP (NO SAVE) - PS2 gsKit + libpad
-   Everything lives in RAM and resets on reboot.
+/* SCRATCH MINI ENGINE v12 SAVE & LOAD + HOME MENU - PS2 gsKit + libpad
+   - Home screen has TWO choices: NEW PROJECT and LOAD PROJECT.
+   - Save & Load project blocks, sprite state, score & timer to memory card (mc0:/SCRATCH_MINI/PROJ1.SAV)
+     or USB mass storage (mass:/SCRATCH_MINI/PROJ1.SAV) with fallback to RAM slot if no media is ready.
    - Left Analog Stick moves virtual cursor; X selects/clicks; TRIANGLE undoes/pops last block.
    - D-Pad (Up/Down/Left/Right) navigates palette & pages; L1/R1 switch category pages directly.
-   - HELP button in editor toggles an instant block guide card explaining the selected/hovered block.
-   - Preserves full Scratch block set, DualShock IF triggers, conditions, actions, pen, clones & HUD. */
+   - HELP button in editor toggles an instant block guide card explaining the selected/hovered block. */
 #include <tamtypes.h>
 #include <kernel.h>
 #include <sifrpc.h>
 #include <iopcontrol.h>
 #include <loadfile.h>
 #include <libpad.h>
+#include <libmc.h>
 #include <gsKit.h>
 #include <dmaKit.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 
 #define MAX_BLOCKS   48
 #define MAX_TRAIL    32
@@ -24,6 +28,7 @@
 #define BASE_AX2     616.0f
 #define BASE_AY2     412.0f
 #define PAGE_SIZE    16
+#define SAVE_MAGIC   0x53435231u /* "SCR1" */
 
 enum {
     /* 1) MOTION (Blue) */
@@ -150,6 +155,22 @@ typedef struct {
 } ProgNode;
 
 typedef struct {
+    unsigned int magic;
+    int progLen;
+    ProgNode prog[MAX_BLOCKS];
+    float spX;
+    float spY;
+    int spDir;
+    int spCostume;
+    int spSize;
+    int spVisible;
+    int spColorIdx;
+    int varScore;
+    int timerFrames;
+    int penDown;
+} SaveBlob;
+
+typedef struct {
     float x, y;
     int colorIdx;
     int size;
@@ -165,6 +186,7 @@ typedef struct {
 
 static GSGLOBAL *gs;
 static char padBuf[256] __attribute__((aligned(64)));
+static int mcReady = 0;
 
 static int screen = SCR_HOME;
 static int pickerMode = PICK_NONE;
@@ -206,6 +228,12 @@ static int flashFrames = 0;
 static int shakeFrames = 0;
 static int fullScreenStage = 0;
 
+/* Status feedback & RAM fallback slot */
+static char statusMsg[32] = "";
+static int statusTimer = 0;
+static SaveBlob ramBackup;
+static int hasRamBackup = 0;
+
 static TrailPoint trail[MAX_TRAIL];
 static int trailHead = 0;
 static CloneParticle clones[MAX_CLONES];
@@ -219,6 +247,12 @@ static int stepTick = 0;
 static int waitFrames = 0;
 
 /* ---------- Helpers ---------- */
+static void setStatus(const char *msg, int frames)
+{
+    snprintf(statusMsg, sizeof(statusMsg), "%s", msg);
+    statusTimer = frames;
+}
+
 static int nextRand(int maxVal)
 {
     if (maxVal <= 0) return 0;
@@ -842,6 +876,156 @@ static void spriteColor(int idx, int *r, int *g, int *b)
     }
 }
 
+/* ---------- Save / Load (Memory Card / USB + RAM Fallback) ---------- */
+static SaveBlob saveBuf __attribute__((aligned(64)));
+static SaveBlob loadBuf __attribute__((aligned(64)));
+
+static void packSaveBlob(SaveBlob *b)
+{
+    int i;
+    memset(b, 0, sizeof(SaveBlob));
+    b->magic = SAVE_MAGIC;
+    b->progLen = progLen;
+    for (i = 0; i < progLen && i < MAX_BLOCKS; i++) {
+        b->prog[i] = prog[i];
+    }
+    b->spX = spX;
+    b->spY = spY;
+    b->spDir = spDir;
+    b->spCostume = spCostume;
+    b->spSize = spSize;
+    b->spVisible = spVisible;
+    b->spColorIdx = spColorIdx;
+    b->varScore = varScore;
+    b->timerFrames = timerFrames;
+    b->penDown = penDown;
+}
+
+static int applySaveBlob(const SaveBlob *b)
+{
+    int i;
+    if (!b || b->magic != SAVE_MAGIC) return 0;
+    if (b->progLen < 0 || b->progLen > MAX_BLOCKS) return 0;
+
+    progLen = b->progLen;
+    for (i = 0; i < progLen; i++) {
+        prog[i] = b->prog[i];
+    }
+    spX = b->spX;
+    spY = b->spY;
+    spDir = b->spDir % 4;
+    if (spDir < 0) spDir += 4;
+    spCostume = b->spCostume % 4;
+    if (spCostume < 0) spCostume += 4;
+    spSize = b->spSize;
+    spVisible = b->spVisible ? 1 : 0;
+    spColorIdx = b->spColorIdx % 6;
+    if (spColorIdx < 0) spColorIdx += 6;
+    lastTrackedColor = spColorIdx;
+    varScore = b->varScore;
+    timerFrames = b->timerFrames;
+    penDown = b->penDown ? 1 : 0;
+    running = 0;
+    pc = 0;
+    stepTick = 0;
+    waitFrames = 0;
+    sayMode = 0;
+    sayTimer = 0;
+    clearPenTrail();
+    for (i = 0; i < MAX_CLONES; i++) clones[i].life = 0;
+    clampSpriteToStage();
+    return 1;
+}
+
+static int saveToMc(const SaveBlob *b)
+{
+    int fd;
+    if (!mcReady) return 0;
+    mcMkdir("mc0:/SCRATCH_MINI");
+    mcSync(0, NULL, NULL);
+    fd = mcOpen("mc0:/SCRATCH_MINI/PROJ1.SAV", O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) return 0;
+    {
+        int w = mcWrite(fd, (void *)b, sizeof(SaveBlob));
+        mcSync(0, NULL, NULL);
+        mcClose(fd);
+        mcSync(0, NULL, NULL);
+        return (w == (int)sizeof(SaveBlob)) ? 1 : 0;
+    }
+}
+
+static int loadFromMc(SaveBlob *b)
+{
+    int fd, r;
+    if (!mcReady) return 0;
+    fd = mcOpen("mc0:/SCRATCH_MINI/PROJ1.SAV", O_RDONLY);
+    if (fd < 0) return 0;
+    r = mcRead(fd, (void *)b, sizeof(SaveBlob));
+    mcSync(0, NULL, NULL);
+    mcClose(fd);
+    mcSync(0, NULL, NULL);
+    return (r == (int)sizeof(SaveBlob) && b->magic == SAVE_MAGIC) ? 1 : 0;
+}
+
+static int saveToUsb(const SaveBlob *b)
+{
+    FILE *f;
+    mkdir("mass:/SCRATCH_MINI", 0777);
+    f = fopen("mass:/SCRATCH_MINI/PROJ1.SAV", "wb");
+    if (!f) return 0;
+    if (fwrite(b, 1, sizeof(SaveBlob), f) != sizeof(SaveBlob)) {
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    return 1;
+}
+
+static int loadFromUsb(SaveBlob *b)
+{
+    FILE *f;
+    size_t r;
+    f = fopen("mass:/SCRATCH_MINI/PROJ1.SAV", "rb");
+    if (!f) return 0;
+    r = fread(b, 1, sizeof(SaveBlob), f);
+    fclose(f);
+    return (r == sizeof(SaveBlob) && b->magic == SAVE_MAGIC) ? 1 : 0;
+}
+
+static void saveProject(void)
+{
+    packSaveBlob(&saveBuf);
+    ramBackup = saveBuf;
+    hasRamBackup = 1;
+
+    if (saveToMc(&saveBuf)) {
+        setStatus("SAVED TO MC0", 90);
+    } else if (saveToUsb(&saveBuf)) {
+        setStatus("SAVED TO USB", 90);
+    } else {
+        setStatus("SAVED IN RAM", 90);
+    }
+}
+
+static int loadProject(void)
+{
+    memset(&loadBuf, 0, sizeof(SaveBlob));
+    if (loadFromMc(&loadBuf) && applySaveBlob(&loadBuf)) {
+        setStatus("LOADED FROM MC0", 90);
+        return 1;
+    }
+    if (loadFromUsb(&loadBuf) && applySaveBlob(&loadBuf)) {
+        setStatus("LOADED FROM USB", 90);
+        return 1;
+    }
+    if (hasRamBackup && applySaveBlob(&ramBackup)) {
+        setStatus("LOADED FROM RAM", 90);
+        return 1;
+    }
+    setStatus("NO SAVE FOUND", 90);
+    return 0;
+}
+
 /* ---------- Project & VM Execution ---------- */
 static void resetNewProject(void)
 {
@@ -996,6 +1180,7 @@ static void execNode(const ProgNode *n)
 
 static void stepVM(void)
 {
+    if (statusTimer > 0) statusTimer--;
     if (flashFrames > 0) flashFrames--;
     if (shakeFrames > 0) shakeFrames--;
     if (sayTimer > 0) {
@@ -1076,8 +1261,8 @@ static int getInspectedBlockId(void)
         int col = (localIdx < 8) ? 0 : 1;
         int row = (col == 0) ? localIdx : (localIdx - 8);
         float bx = (col == 0) ? 14.0f : 118.0f;
-        float by = 68.0f + (float)row * 22.0f;
-        if (by + 16.0f < 252.0f && hitRect(bx, by, 98.0f, 16.0f)) {
+        float by = 73.0f + (float)row * 21.5f;
+        if (by + 16.0f < 250.0f && hitRect(bx, by, 98.0f, 16.0f)) {
             return i;
         }
     }
@@ -1137,9 +1322,18 @@ static void handlePickerClick(void)
 static void handleClick(void)
 {
     if (screen == SCR_HOME) {
-        if (hitRect(180.0f, 200.0f, 280.0f, 54.0f)) {
+        /* Option 1: NEW PROJECT */
+        if (hitRect(180.0f, 196.0f, 280.0f, 48.0f)) {
             fullScreenStage = 0;
             resetNewProject();
+            setStatus("NEW PROJECT", 70);
+            screen = SCR_EDITOR;
+        }
+        /* Option 2: LOAD PROJECT */
+        else if (hitRect(180.0f, 258.0f, 280.0f, 48.0f)) {
+            fullScreenStage = 0;
+            resetNewProject();
+            loadProject();
             screen = SCR_EDITOR;
         }
         return;
@@ -1151,11 +1345,19 @@ static void handleClick(void)
             return;
         }
 
-        if (hitRect(320.0f, 16.0f, 84.0f, 34.0f)) {
+        /* SAVE button in top bar */
+        if (hitRect(236.0f, 16.0f, 80.0f, 34.0f)) {
+            saveProject();
+            return;
+        }
+
+        /* HELP button in top bar */
+        if (hitRect(322.0f, 16.0f, 82.0f, 34.0f)) {
             helpOpen = !helpOpen;
             return;
         }
 
+        /* FULLSCREEN button in top bar */
         if (hitRect(410.0f, 16.0f, 102.0f, 34.0f)) {
             toggleFullScreenStage();
             return;
@@ -1175,7 +1377,7 @@ static void handleClick(void)
             return;
         }
 
-        if (hitRect(154.0f, 51.0f, 62.0f, 13.0f)) {
+        if (hitRect(154.0f, 57.0f, 62.0f, 13.0f)) {
             cyclePalettePage(1);
             return;
         }
@@ -1191,8 +1393,8 @@ static void handleClick(void)
                 int col = (localIdx < 8) ? 0 : 1;
                 int row = (col == 0) ? localIdx : (localIdx - 8);
                 float bx = (col == 0) ? 14.0f : 118.0f;
-                float by = 68.0f + (float)row * 22.0f;
-                if (by + 16.0f < 252.0f && hitRect(bx, by, 98.0f, 16.0f)) {
+                float by = 73.0f + (float)row * 21.5f;
+                if (by + 16.0f < 250.0f && hitRect(bx, by, 98.0f, 16.0f)) {
                     int trigMask = 0;
                     selectedBlk = i;
                     if (isButtonTriggerBlk(i, &trigMask)) {
@@ -1209,8 +1411,8 @@ static void handleClick(void)
             }
 
             for (i = 0; i < progLen; i++) {
-                float sy = 266.0f + (float)i * 10.0f;
-                if (sy + 8.0f < 436.0f && hitRect(14.0f, sy, 202.0f, 8.0f)) {
+                float sy = 268.0f + (float)i * 10.5f;
+                if (sy + 8.5f < 434.0f && hitRect(14.0f, sy, 202.0f, 8.5f)) {
                     int j;
                     for (j = i; j < progLen - 1; j++) prog[j] = prog[j + 1];
                     progLen--;
@@ -1224,7 +1426,7 @@ static void handleClick(void)
             toggleRunState();
             return;
         }
-        if (hitRect(134.0f, 16.0f, 96.0f, 34.0f)) {
+        if (hitRect(132.0f, 16.0f, 98.0f, 34.0f)) {
             progLen = 0;
             running = 0;
             pc = 0;
@@ -1234,6 +1436,7 @@ static void handleClick(void)
         }
         if (hitRect(518.0f, 16.0f, 102.0f, 34.0f)) {
             running = 0;
+            helpOpen = 0;
             screen = SCR_HOME;
             return;
         }
@@ -1268,18 +1471,28 @@ static void drawCursor(void)
 
 static void drawHome(void)
 {
-    int hov = hitRect(180.0f, 200.0f, 280.0f, 54.0f);
-    box(44.0f, 44.0f, 552.0f, 148.0f, 16, 22, 42);
-    box(44.0f, 44.0f, 552.0f, 3.0f, 85, 215, 255);
+    int hovNew = hitRect(180.0f, 196.0f, 280.0f, 48.0f);
+    int hovLoad = hitRect(180.0f, 258.0f, 280.0f, 48.0f);
 
-    center(58.0f, 9.0f, "SCRATCH MINI", 95, 235, 255);
-    center(112.0f, 2.8f, "STICK CURSOR  X ADD  TRI UNDO", 235, 242, 255);
-    center(138.0f, 2.6f, "L1/R1 PAGES  START RUN  SEL FULL", 170, 245, 210);
-    center(164.0f, 2.5f, "CLICK HELP IN EDITOR FOR BLOCK GUIDE", 255, 215, 110);
+    box(44.0f, 38.0f, 552.0f, 134.0f, 16, 22, 42);
+    box(44.0f, 38.0f, 552.0f, 3.0f, 85, 215, 255);
 
-    block25D(180.0f, 204.0f, 280.0f, 54.0f, hov ? 6.0f : 4.0f,
-             hov ? 90 : 45, hov ? 210 : 140, hov ? 130 : 230);
-    center(221.0f, 5.0f, "NEW PROJECT", 255, 255, 255);
+    center(52.0f, 8.8f, "SCRATCH MINI", 95, 235, 255);
+    center(102.0f, 2.7f, "STICK CURSOR  X ADD  TRI UNDO", 235, 242, 255);
+    center(126.0f, 2.5f, "L1/R1 PAGES  START RUN  SEL FULL", 170, 245, 210);
+    center(150.0f, 2.4f, "SAVE BUTTON IN EDITOR  HELP GUIDE", 255, 215, 110);
+
+    block25D(180.0f, 196.0f, 280.0f, 48.0f, hovNew ? 5.0f : 3.5f,
+             hovNew ? 90 : 45, hovNew ? 210 : 140, hovNew ? 130 : 230);
+    center(210.0f, 4.6f, "NEW PROJECT", 255, 255, 255);
+
+    block25D(180.0f, 258.0f, 280.0f, 48.0f, hovLoad ? 5.0f : 3.5f,
+             hovLoad ? 240 : 195, hovLoad ? 175 : 125, hovLoad ? 55 : 35);
+    center(272.0f, 4.6f, "LOAD PROJECT", 255, 255, 255);
+
+    if (statusTimer > 0) {
+        center(336.0f, 2.6f, statusMsg, 145, 245, 185);
+    }
 }
 
 static void drawHelpCard(float x1, float y1, float x2, float y2)
@@ -1291,6 +1504,7 @@ static void drawHelpCard(float x1, float y1, float x2, float y2)
     float cy = y2 - 84.0f;
     char titleBuf[44];
 
+    (void)y1;
     if (cw < 160.0f) cw = 160.0f;
     blkColor(hId, &hr, &hg, &hb);
 
@@ -1365,22 +1579,26 @@ static void drawEditor(void)
     text(36.0f, 26.0f, 3.2f, running ? "STOP" : "RUN", 255, 255, 255);
 
     if (!fullScreenStage) {
-        box(134.0f, 16.0f, 96.0f, 34.0f, 175, 95, 45);
-        text(146.0f, 26.0f, 2.8f, "CLEAR", 255, 255, 255);
-        snprintf(hud, sizeof(hud), "SCR:%d", varScore);
-        text(238.0f, 26.0f, 2.25f, hud, 255, 220, 95);
+        box(132.0f, 16.0f, 98.0f, 34.0f, 175, 95, 45);
+        text(144.0f, 26.0f, 2.7f, "CLEAR", 255, 255, 255);
     } else {
         snprintf(hud, sizeof(hud), "SCR:%d  T:%dS", varScore, timerFrames / 60);
-        text(142.0f, 26.0f, 2.4f, hud, 255, 220, 100);
+        text(136.0f, 26.0f, 2.35f, hud, 255, 220, 100);
     }
 
-    /* Dedicated HELP toggle button */
-    box(320.0f, 16.0f, 84.0f, 34.0f, helpOpen ? 225 : 55, helpOpen ? 175 : 105, helpOpen ? 45 : 175);
-    text(334.0f, 26.0f, 2.6f, "HELP", 255, 255, 255);
+    /* SAVE button */
+    box(236.0f, 16.0f, 80.0f, 34.0f, 55, 145, 215);
+    text(248.0f, 26.0f, 2.5f, "SAVE", 255, 255, 255);
 
+    /* HELP button */
+    box(322.0f, 16.0f, 82.0f, 34.0f, helpOpen ? 225 : 55, helpOpen ? 175 : 105, helpOpen ? 45 : 175);
+    text(335.0f, 26.0f, 2.5f, "HELP", 255, 255, 255);
+
+    /* FULLSCREEN button */
     box(410.0f, 16.0f, 102.0f, 34.0f, fullScreenStage ? 55 : 70, fullScreenStage ? 165 : 115, fullScreenStage ? 135 : 195);
     text(420.0f, 26.0f, 2.4f, fullScreenStage ? "EXIT FULL" : "FULLSCREEN", 255, 255, 255);
 
+    /* BACK button */
     box(518.0f, 16.0f, 102.0f, 34.0f, 80, 80, 118);
     text(540.0f, 26.0f, 3.2f, "BACK", 255, 255, 255);
 
@@ -1390,7 +1608,6 @@ static void drawEditor(void)
         char pgTag[16];
         if (endIdx > BLK_COUNT) endIdx = BLK_COUNT;
 
-        /* Left Sidebar Frame */
         box(10.0f, 56.0f, 212.0f, 382.0f, 15, 20, 36);
 
         text(14.0f, 58.0f, 1.9f, "BLOCKS (L1/R1)", 180, 220, 255);
@@ -1443,8 +1660,13 @@ static void drawEditor(void)
     } else {
         box(x1, y1, x2 - x1, y2 - y1, 13, 17, 32);
     }
-    snprintf(hud, sizeof(hud), "T:%dS  PEN:%s", timerFrames / 60, penDown ? "ON" : "OFF");
-    text(x1 + 8.0f, y1 + 8.0f, 2.2f, hud, 140, 180, 225);
+
+    if (statusTimer > 0) {
+        snprintf(hud, sizeof(hud), "SCR:%d  %s", varScore, statusMsg);
+    } else {
+        snprintf(hud, sizeof(hud), "SCR:%d  T:%dS  PEN:%s", varScore, timerFrames / 60, penDown ? "ON" : "OFF");
+    }
+    text(x1 + 8.0f, y1 + 8.0f, 2.2f, hud, 145, 210, 240);
 
     /* Pen Trail & Stamps */
     for (i = 0; i < MAX_TRAIL; i++) {
@@ -1506,7 +1728,7 @@ static void draw(void)
     drawCursor();
 }
 
-/* ---------- PS2 System & DualShock Input ---------- */
+/* ---------- PS2 System, MC & DualShock Input ---------- */
 static void initSystem(void)
 {
     SifInitRpc(0);
@@ -1518,6 +1740,16 @@ static void initSystem(void)
     if (SifLoadModule("rom0:SIO2MAN", 0, NULL) < 0 ||
         SifLoadModule("rom0:PADMAN", 0, NULL) < 0)
         SleepThread();
+
+    if (SifLoadModule("rom0:MCMAN", 0, NULL) >= 0 &&
+        SifLoadModule("rom0:MCSERV", 0, NULL) >= 0) {
+        if (mcInit(0) >= 0) {
+            int type = 0, freeC = 0, fmt = 0;
+            mcGetInfo(0, 0, &type, &freeC, &fmt);
+            mcSync(0, NULL, NULL);
+            mcReady = 1;
+        }
+    }
 
     padInit(0);
     padPortOpen(0, 0, padBuf);
