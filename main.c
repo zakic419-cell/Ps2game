@@ -28,7 +28,9 @@
 #define BASE_AX2     616.0f
 #define BASE_AY2     412.0f
 #define PAGE_SIZE    16
-#define SAVE_MAGIC   0x53435231u /* "SCR1" */
+#define MAX_CANVAS   256
+#define SAVE_MAGIC_V1 0x53435231u /* "SCR1" */
+#define SAVE_MAGIC    0x53435232u /* "SCR2" */
 
 enum {
     /* 1) MOTION (Blue) */
@@ -115,6 +117,7 @@ enum {
     COND_SCORE_EVEN,     /* SCORE EVEN */
     COND_TIMER_3,        /* TIMER >= 3S */
     COND_STICK_MOVED,    /* STICK ACTIVE */
+    COND_CANVAS,         /* TOUCHING DRAW */
     COND_COUNT
 };
 
@@ -155,6 +158,13 @@ typedef struct {
 } ProgNode;
 
 typedef struct {
+    float x, y;
+    int colorIdx;
+    int size;
+    int active;
+} CanvasDot;
+
+typedef struct {
     unsigned int magic;
     int progLen;
     ProgNode prog[MAX_BLOCKS];
@@ -168,6 +178,8 @@ typedef struct {
     int varScore;
     int timerFrames;
     int penDown;
+    int canvasCount;
+    CanvasDot canvas[MAX_CANVAS];
 } SaveBlob;
 
 typedef struct {
@@ -237,6 +249,13 @@ static int hasRamBackup = 0;
 static TrailPoint trail[MAX_TRAIL];
 static int trailHead = 0;
 static CloneParticle clones[MAX_CLONES];
+static CanvasDot canvasDots[MAX_CANVAS];
+static int canvasHead = 0;
+static int canvasCount = 0;
+static int drawMode = 0;      /* 0=normal editor/stage, 1=freehand canvas draw mode */
+static int eraserMode = 0;    /* 0=brush, 1=eraser */
+static int drawColorIdx = 0;  /* 0..5 */
+static int brushSize = 6;     /* 4..14 */
 
 /* Program blocks in RAM */
 static ProgNode prog[MAX_BLOCKS];
@@ -367,6 +386,44 @@ static void clearPenTrail(void)
     int i;
     for (i = 0; i < MAX_TRAIL; i++) trail[i].active = 0;
     trailHead = 0;
+}
+
+static void clearCanvasStrokes(void)
+{
+    int i;
+    for (i = 0; i < MAX_CANVAS; i++) canvasDots[i].active = 0;
+    canvasHead = 0;
+    canvasCount = 0;
+}
+
+static void paintCanvasAt(float x, float y, int erase)
+{
+    float x1, y1, x2, y2;
+    int i;
+    getStageRect(&x1, &y1, &x2, &y2);
+    if (x < x1 || x > x2 || y < y1 || y > y2) return;
+
+    if (erase) {
+        float rad = (float)(brushSize + 6);
+        for (i = 0; i < MAX_CANVAS; i++) {
+            if (canvasDots[i].active) {
+                float dx = canvasDots[i].x - x;
+                float dy = canvasDots[i].y - y;
+                if (dx * dx + dy * dy <= rad * rad) {
+                    canvasDots[i].active = 0;
+                }
+            }
+        }
+        return;
+    }
+
+    canvasDots[canvasHead].x = x;
+    canvasDots[canvasHead].y = y;
+    canvasDots[canvasHead].colorIdx = drawColorIdx;
+    canvasDots[canvasHead].size = brushSize;
+    canvasDots[canvasHead].active = 1;
+    canvasHead = (canvasHead + 1) % MAX_CANVAS;
+    if (canvasCount < MAX_CANVAS) canvasCount++;
 }
 
 static void clampSpriteToStage(void)
@@ -563,6 +620,29 @@ static int spTouchingCursor(void)
             curY + 10.0f >= spY && curY <= spY + (float)spSize) ? 1 : 0;
 }
 
+static int spTouchingCanvas(void)
+{
+    int i;
+    float x1 = spX - 2.0f;
+    float y1 = spY - 2.0f;
+    float x2 = spX + (float)spSize + 2.0f;
+    float y2 = spY + (float)spSize + 2.0f;
+    if (!spVisible) return 0;
+    for (i = 0; i < MAX_CANVAS; i++) {
+        if (canvasDots[i].active) {
+            float half = (float)canvasDots[i].size * 0.5f;
+            float dx1 = canvasDots[i].x - half;
+            float dy1 = canvasDots[i].y - half;
+            float dx2 = canvasDots[i].x + half;
+            float dy2 = canvasDots[i].y + half;
+            if (dx2 >= x1 && dx1 <= x2 && dy2 >= y1 && dy1 <= y2) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int isButtonTriggerBlk(int blkId, int *outMask)
 {
     switch (blkId) {
@@ -600,6 +680,7 @@ static int evalCondition(int condId)
         case COND_SCORE_EVEN:  return ((varScore % 2) == 0) ? 1 : 0;
         case COND_TIMER_3:     return (timerFrames >= 180) ? 1 : 0;
         case COND_STICK_MOVED: return (stickX != 0.0f || stickY != 0.0f) ? 1 : 0;
+        case COND_CANVAS:      return spTouchingCanvas();
         default:               return 0;
     }
 }
@@ -647,6 +728,7 @@ static const char *condLabel(int condId)
         case COND_SCORE_EVEN:  return "SCORE EVEN";
         case COND_TIMER_3:     return "TIMER >= 3S";
         case COND_STICK_MOVED: return "STICK ACTIVE";
+        case COND_CANVAS:      return "TOUCHING DRAW";
         default:               return "COND";
     }
 }
@@ -899,12 +981,16 @@ static void packSaveBlob(SaveBlob *b)
     b->varScore = varScore;
     b->timerFrames = timerFrames;
     b->penDown = penDown;
+    b->canvasCount = (canvasCount > MAX_CANVAS) ? MAX_CANVAS : canvasCount;
+    for (i = 0; i < MAX_CANVAS; i++) {
+        b->canvas[i] = canvasDots[i];
+    }
 }
 
 static int applySaveBlob(const SaveBlob *b)
 {
     int i;
-    if (!b || b->magic != SAVE_MAGIC) return 0;
+    if (!b || (b->magic != SAVE_MAGIC && b->magic != SAVE_MAGIC_V1)) return 0;
     if (b->progLen < 0 || b->progLen > MAX_BLOCKS) return 0;
 
     progLen = b->progLen;
@@ -932,6 +1018,18 @@ static int applySaveBlob(const SaveBlob *b)
     sayMode = 0;
     sayTimer = 0;
     clearPenTrail();
+    clearCanvasStrokes();
+    if (b->magic == SAVE_MAGIC) {
+        canvasCount = 0;
+        canvasHead = 0;
+        for (i = 0; i < MAX_CANVAS; i++) {
+            canvasDots[i] = b->canvas[i];
+            if (canvasDots[i].active) {
+                canvasCount++;
+                canvasHead = (i + 1) % MAX_CANVAS;
+            }
+        }
+    }
     for (i = 0; i < MAX_CLONES; i++) clones[i].life = 0;
     clampSpriteToStage();
     return 1;
@@ -1059,6 +1157,9 @@ static void resetNewProject(void)
     spVx = 2.5f;
     spVy = 2.0f;
     clearPenTrail();
+    clearCanvasStrokes();
+    drawMode = 0;
+    eraserMode = 0;
     for (i = 0; i < MAX_CLONES; i++) clones[i].life = 0;
     spGoCenter();
     progLen = 0;
@@ -1215,6 +1316,9 @@ static void stepVM(void)
         stepTick = 0;
         if (pc >= progLen) pc = 0;
         execNode(&prog[pc]);
+        if (spTouchingCanvas() && flashFrames == 0) {
+            flashFrames = 3;
+        }
         pc++;
         if (pc >= progLen) pc = 0;
     }
@@ -1369,10 +1473,53 @@ static void handleClick(void)
             return;
         }
 
+        /* DRAW button in top bar (replaces CLEAR width slightly with compact layout) */
+        if (hitRect(132.0f, 16.0f, 56.0f, 34.0f) && !fullScreenStage) {
+            progLen = 0;
+            running = 0;
+            pc = 0;
+            waitFrames = 0;
+            clearPenTrail();
+            return;
+        }
+        if (hitRect(190.0f, 16.0f, 44.0f, 34.0f)) {
+            drawMode = !drawMode;
+            if (drawMode) helpOpen = 0;
+            setStatus(drawMode ? "DRAW ON" : "DRAW OFF", 60);
+            return;
+        }
+
         /* FULLSCREEN button in top bar */
         if (hitRect(410.0f, 16.0f, 102.0f, 34.0f)) {
             toggleFullScreenStage();
             return;
+        }
+
+        if (drawMode) {
+            float sx1, sy1, sx2, sy2;
+            getStageRect(&sx1, &sy1, &sx2, &sy2);
+            /* Color swatch button */
+            if (hitRect(sx1 + 8.0f, sy2 - 30.0f, 76.0f, 22.0f)) {
+                eraserMode = 0;
+                drawColorIdx = (drawColorIdx + 1) % 6;
+                return;
+            }
+            /* Eraser toggle button */
+            if (hitRect(sx1 + 92.0f, sy2 - 30.0f, 82.0f, 22.0f)) {
+                eraserMode = !eraserMode;
+                return;
+            }
+            /* Brush size button */
+            if (hitRect(sx1 + 182.0f, sy2 - 30.0f, 78.0f, 22.0f)) {
+                brushSize = (brushSize >= 14) ? 4 : (brushSize + 4);
+                return;
+            }
+            /* Clear canvas button */
+            if (hitRect(sx1 + 268.0f, sy2 - 30.0f, 96.0f, 22.0f)) {
+                clearCanvasStrokes();
+                setStatus("CANVAS CLEARED", 60);
+                return;
+            }
         }
 
         if (fullScreenStage) {
@@ -1438,14 +1585,7 @@ static void handleClick(void)
             toggleRunState();
             return;
         }
-        if (hitRect(132.0f, 16.0f, 98.0f, 34.0f)) {
-            progLen = 0;
-            running = 0;
-            pc = 0;
-            waitFrames = 0;
-            clearPenTrail();
-            return;
-        }
+
         if (hitRect(518.0f, 16.0f, 102.0f, 34.0f)) {
             running = 0;
             helpOpen = 0;
@@ -1591,12 +1731,14 @@ static void drawEditor(void)
     text(36.0f, 26.0f, 3.2f, running ? "STOP" : "RUN", 255, 255, 255);
 
     if (!fullScreenStage) {
-        box(132.0f, 16.0f, 98.0f, 34.0f, 175, 95, 45);
-        text(144.0f, 26.0f, 2.7f, "CLEAR", 255, 255, 255);
+        box(132.0f, 16.0f, 56.0f, 34.0f, 175, 95, 45);
+        text(136.0f, 26.0f, 2.15f, "CLR", 255, 255, 255);
     } else {
         snprintf(hud, sizeof(hud), "SCR:%d  T:%dS", varScore, timerFrames / 60);
-        text(136.0f, 26.0f, 2.35f, hud, 255, 220, 100);
+        text(134.0f, 26.0f, 2.15f, hud, 255, 220, 100);
     }
+    box(190.0f, 16.0f, 44.0f, 34.0f, drawMode ? 45 : 85, drawMode ? 190 : 75, drawMode ? 120 : 145);
+    text(194.0f, 26.0f, 2.15f, "DRW", 255, 255, 255);
 
     /* SAVE button */
     box(236.0f, 16.0f, 80.0f, 34.0f, 55, 145, 215);
@@ -1673,12 +1815,24 @@ static void drawEditor(void)
         box(x1, y1, x2 - x1, y2 - y1, 13, 17, 32);
     }
 
-    if (statusTimer > 0) {
+    if (drawMode) {
+        snprintf(hud, sizeof(hud), "CANVAS MODE  SZ:%d  %s", brushSize, eraserMode ? "ERASE" : "BRUSH");
+    } else if (statusTimer > 0) {
         snprintf(hud, sizeof(hud), "SCR:%d  %s", varScore, statusMsg);
     } else {
         snprintf(hud, sizeof(hud), "SCR:%d  T:%dS  PEN:%s", varScore, timerFrames / 60, penDown ? "ON" : "OFF");
     }
-    text(x1 + 8.0f, y1 + 8.0f, 2.2f, hud, 145, 210, 240);
+    text(x1 + 8.0f, y1 + 8.0f, 2.2f, hud, drawMode ? 130 : 145, drawMode ? 245 : 210, drawMode ? 185 : 240);
+
+    /* Freehand Canvas Strokes (separate from sprite pen) */
+    for (i = 0; i < MAX_CANVAS; i++) {
+        if (canvasDots[i].active) {
+            int dr, dg, db;
+            float sz = (float)canvasDots[i].size;
+            spriteColor(canvasDots[i].colorIdx, &dr, &dg, &db);
+            box(canvasDots[i].x - sz * 0.5f, canvasDots[i].y - sz * 0.5f, sz, sz, dr, dg, db);
+        }
+    }
 
     /* Pen Trail & Stamps */
     for (i = 0; i < MAX_TRAIL; i++) {
@@ -1723,6 +1877,24 @@ static void drawEditor(void)
     }
 
     /* Optional Help Card inside Stage when HELP is active */
+    if (drawMode && pickerMode == PICK_NONE) {
+        int cr, cg, cb;
+        char szLbl[16];
+        spriteColor(drawColorIdx, &cr, &cg, &cb);
+        box(x1 + 8.0f, y2 - 30.0f, 76.0f, 22.0f, cr, cg, cb);
+        text(x1 + 14.0f, y2 - 25.0f, 2.15f, "COLOR", 10, 15, 25);
+
+        box(x1 + 92.0f, y2 - 30.0f, 82.0f, 22.0f, eraserMode ? 220 : 55, eraserMode ? 75 : 95, eraserMode ? 85 : 155);
+        text(x1 + 98.0f, y2 - 25.0f, 2.15f, eraserMode ? "ERASING" : "ERASER", 255, 255, 255);
+
+        snprintf(szLbl, sizeof(szLbl), "SZ:%d", brushSize);
+        box(x1 + 182.0f, y2 - 30.0f, 78.0f, 22.0f, 65, 85, 135);
+        text(x1 + 190.0f, y2 - 25.0f, 2.15f, szLbl, 255, 255, 255);
+
+        box(x1 + 268.0f, y2 - 30.0f, 96.0f, 22.0f, 175, 65, 65);
+        text(x1 + 276.0f, y2 - 25.0f, 2.15f, "WIPE", 255, 255, 255);
+    }
+
     if (helpOpen && pickerMode == PICK_NONE) {
         drawHelpCard(x1, y1, x2, y2);
     }
@@ -1850,6 +2022,12 @@ int main(int argc, char *argv[])
 
         if (hit & PAD_CROSS) {
             handleClick();
+        }
+        if (screen == SCR_EDITOR && drawMode && (heldButtons & PAD_CROSS)) {
+            paintCanvasAt(curX + 6.0f, curY + 6.0f, eraserMode);
+        }
+        if (screen == SCR_EDITOR && drawMode && (hit & PAD_CIRCLE)) {
+            eraserMode = !eraserMode;
         }
 
         if (screen == SCR_EDITOR && (hit & PAD_TRIANGLE)) {
