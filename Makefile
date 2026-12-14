@@ -1,4 +1,5 @@
-EE_BIN = past_self.elf
+EE_BIN = pastself.elf
+
 EE_OBJS = main.o
 
 GSKIT ?= /usr/local/ps2dev/gsKit
