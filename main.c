@@ -885,15 +885,15 @@ static void execSubActionFor(int idx, int actId)
 {
     GameObject *o = &objs[idx];
     switch (actId) {
-        case ACT_MOVE_10:      objStepDirection(idx, 10.0f); break;
-        case ACT_MOVE_BACK:    objStepDirection(idx, -10.0f); break;
-        case ACT_DASH_24:      objStepDirection(idx, 24.0f); break;
+        case ACT_MOVE_10:      objStepDirection(idx, 3.0f); break;
+        case ACT_MOVE_BACK:    objStepDirection(idx, -3.0f); break;
+        case ACT_DASH_24:      objStepDirection(idx, 7.0f); break;
         case ACT_TURN_CW:      o->dir = (o->dir + 1) % 4; break;
         case ACT_TURN_CCW:     o->dir = (o->dir + 3) % 4; break;
         case ACT_POINT_CURSOR: objPointTowardsCursor(idx); break;
         case ACT_POINT_PLAYER: objPointTowardsPlayer(idx); break;
-        case ACT_CHG_X12:      objChangeX(idx, 12.0f); break;
-        case ACT_CHG_Y12:      objChangeY(idx, 12.0f); break;
+        case ACT_CHG_X12:      objChangeX(idx, 3.5f); break;
+        case ACT_CHG_Y12:      objChangeY(idx, 3.5f); break;
         case ACT_GOTO_CENTER:  objGoCenter(idx); break;
         case ACT_GOTO_RAND:    objGoRandom(idx); break;
         case ACT_GOTO_CURSOR:  objGoCursor(idx); break;
@@ -1335,10 +1335,10 @@ static void execNodeFor(int idx, const ProgNode *n)
     }
 
     switch (id) {
-        case BLK_MOVE_10:      objStepDirection(idx, 10.0f); break;
-        case BLK_MOVE_BACK:    objStepDirection(idx, -10.0f); break;
-        case BLK_DASH_24:      objStepDirection(idx, 24.0f); break;
-        case BLK_STEP_BIG:     objStepDirection(idx, 36.0f); break;
+        case BLK_MOVE_10:      objStepDirection(idx, 3.0f); break;
+        case BLK_MOVE_BACK:    objStepDirection(idx, -3.0f); break;
+        case BLK_DASH_24:      objStepDirection(idx, 7.0f); break;
+        case BLK_STEP_BIG:     objStepDirection(idx, 9.0f); break;
         case BLK_TURN_CW:      o->dir = (o->dir + 1) % 4; break;
         case BLK_TURN_CCW:     o->dir = (o->dir + 3) % 4; break;
         case BLK_POINT_R:      o->dir = 0; break;
@@ -1347,12 +1347,12 @@ static void execNodeFor(int idx, const ProgNode *n)
         case BLK_POINT_D:      o->dir = 1; break;
         case BLK_POINT_CURSOR: objPointTowardsCursor(idx); break;
         case BLK_POINT_PLAYER: objPointTowardsPlayer(idx); break;
-        case BLK_CHASE_PLAYER: objPointTowardsPlayer(idx); objStepDirection(idx, (float)o->speed * 2.5f); break;
+        case BLK_CHASE_PLAYER: objPointTowardsPlayer(idx); objStepDirection(idx, (float)o->speed * 0.75f); break;
         case BLK_GOTO_CENTER:  objGoCenter(idx); break;
         case BLK_GOTO_RAND:    objGoRandom(idx); break;
         case BLK_GOTO_CURSOR:  objGoCursor(idx); break;
-        case BLK_CHANGE_X:     objChangeX(idx, 12.0f); break;
-        case BLK_CHANGE_Y:     objChangeY(idx, 12.0f); break;
+        case BLK_CHANGE_X:     objChangeX(idx, 3.5f); break;
+        case BLK_CHANGE_Y:     objChangeY(idx, 3.5f); break;
         case BLK_BOUNCE_EDGE:  objIfOnEdgeBounce(idx); break;
 
         case BLK_SAY_HELLO:    o->sayMode = 1; o->sayTimer = 60; break;
@@ -1455,7 +1455,7 @@ static void runTypeAutoInteractions(void)
 
 static void stepVM(void)
 {
-    int i, anyBlocks = 0;
+    int i, bIdx, anyBlocks = 0;
     if (statusTimer > 0) statusTimer--;
     if (flashFrames > 0) flashFrames--;
     if (shakeFrames > 0) shakeFrames--;
@@ -1484,14 +1484,11 @@ static void stepVM(void)
             o->waitFrames--;
             continue;
         }
-        o->stepTick++;
-        if (o->stepTick >= 4) {
-            o->stepTick = 0;
-            if (o->pc >= o->progLen) o->pc = 0;
-            evalObjIdx = i;
-            execNodeFor(i, &o->prog[o->pc]);
-            o->pc++;
-            if (o->pc >= o->progLen) o->pc = 0;
+        evalObjIdx = i;
+        for (bIdx = 0; bIdx < o->progLen; bIdx++) {
+            o->pc = bIdx;
+            execNodeFor(i, &o->prog[bIdx]);
+            if (!running) break;
         }
     }
     runTypeAutoInteractions();
